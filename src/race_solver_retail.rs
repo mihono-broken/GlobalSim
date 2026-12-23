@@ -809,14 +809,13 @@ impl RaceSolver {
         let total: i32 = self.activate_count.iter().sum();
         self.activate_count_previous_tick = total - self.activate_total_at_tick_start;
         self.activate_total_at_tick_start = total;
-        self.activated_ids_previous_tick = std::mem::take(&mut self.activated_ids_this_tick);
+        std::mem::swap(&mut self.activated_ids_previous_tick, &mut self.activated_ids_this_tick);
+        self.activated_ids_this_tick.clear();
         self.additional_turn_floor = i64::MIN;
+        self.advance_retail_timers(dt);
         let retail = self.retail.as_mut().unwrap();
         if retail.finished {
             retail.after_goal_time += dt;
-        }
-        for timer in &self.timers {
-            timer.set((timer.get() as f32 + dt) as f64);
         }
         if let Some(geometry) = &retail.config.event_geometry {
             (retail.corner, retail.final_corner) = geometry.corner_state_at(

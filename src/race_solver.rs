@@ -175,10 +175,43 @@ fn position_keep_max_threshold(strategy: Strategy, distance: f64) -> f64 {
 
 // ---------------------------------------------------------------------------
 
-pub type Timer = Rc<Cell<f64>>;
+/// Handle of one of a runner's own [`Timers`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Timer(u32);
 
-fn new_timer_value(t: f64) -> Timer {
-    Rc::new(Cell::new(t))
+/// The skill timers of one runner, side by side so that a tick advances them
+/// in one pass. A released slot keeps counting unread until it is reused.
+#[derive(Clone, Default)]
+pub struct Timers {
+    values: Vec<f64>,
+    free: Vec<u32>,
+}
+
+impl Timers {
+    #[inline]
+    pub fn get(&self, timer: Timer) -> f64 { self.values[timer.0 as usize] }
+    #[inline]
+    pub fn set(&mut self, timer: Timer, value: f64) { self.values[timer.0 as usize] = value; }
+
+    fn add(&mut self, value: f64) -> Timer {
+        if let Some(slot) = self.free.pop() {
+            self.values[slot as usize] = value;
+            return Timer(slot);
+        }
+        self.values.push(value);
+        Timer(self.values.len() as u32 - 1)
+    }
+
+    fn release(&mut self, timer: Timer) { self.free.push(timer.0); }
+
+    fn advance(&mut self, dt: f64) {
+        for value in &mut self.values { *value += dt; }
+    }
+
+    #[inline]
+    pub(crate) fn advance_retail(&mut self, dt: f32) {
+        for value in &mut self.values { *value = (*value as f32 + dt) as f64; }
+    }
 }
 
 /// Kahan-Babuska-Neumaier sum: for any sequence, adding a value in any order
@@ -478,35 +511,107 @@ pub struct RaceContext {
     pub team_stats: Option<[f64; 5]>,
 }
 
+/// Fields that every tick reads come first, in the declared order: the state of a
+/// whole field is larger than the L1 cache.
+#[repr(C)]
 pub struct RaceSolver {
-    pub(crate) retail: Option<RetailRuntimeState>,
-    retail_target_modifiers: crate::retail_physics::AdditiveReceiver,
-    retail_accel_modifiers: crate::retail_physics::AdditiveReceiver,
-    modifier_token_counter: u64,
-    pub race_context: RaceContext,
-    pub horse: HorseParameters,
-    pub course: &'static CourseData,
-    pub hp: HpPolicy,
-    pub pacer: Option<Box<RaceSolver>>,
-    pub rng: Rule30CARng,
-    pub gate_index: i32,
+    pub pos: f64,
+    pub lane: f64,
+    lane_target: f64,
+    lane_change_speed: f64,
+    pub current_speed: f64,
+    pub(crate) target_speed: f64,
+    min_speed: f64,
+    accel: f64,
+    pub phase: i32,
+    start_dash: bool,
+    pub is_last_spurt: bool,
+    pub is_pace_down: bool,
+    is_downhill_mode: bool,
+    pub is_kakari: bool,
+    pub rushing_mode: u8,
+    pub moved_lane_this_tick: bool,
+    pub move_lane_continue_direction: i32,
+    pub move_lane_continue_time: f32,
+    pos_keep_speed_coef: f64,
+    slope_per: f64,
+    hill_idx: i64,
+    modifiers_one_frame_accel: f64,
+    pub last_spurt_speed: f64,
+    pub last_spurt_transition: f64,
+    pub last_spurt_calc_count: i32,
+    pub last_spurt_calc_result: i32,
+    pub accumulatetime: Cell<f64>,
+    spot_struggle_timer: Cell<f64>,
+    downhill_timer: Cell<f64>,
+    kakari_timer: Cell<f64>,
+    pub timers: Timers,
+    pub blocked_front_timer: Cell<f64>,
+    pub blocked_side_timer: Cell<f64>,
+    pub blocked_all_timer: Cell<f64>,
+    pub infront_near_lane_timer: Cell<f64>,
+    pub behind_near_lane_timer: Cell<f64>,
+    pub behind_near_lane_set1_timer: Cell<f64>,
+    pub overtake_target_time: f64,
+    pub overtake_target_no_order_up_time: f64,
+    pub overtake_target_no_order_down_time: f64,
     /// Set once the whole roster's `RaceField` is built. `None` during the
     /// very first ("gate skill") activation round inside `new()`, since no
     /// other horse exists yet at that point.
     pub field_index: Option<usize>,
-    pub initial_ability_activations: Vec<(i32, f64)>,
-
-    pub pending_skills: Vec<PendingSkill>,
-    skill_scan: SkillScanIndex,
-    pub pending_removal: BTreeSet<String>,
+    pub course: &'static CourseData,
+    pub horse: HorseParameters,
+    pub hp: HpPolicy,
+    retail_target_modifiers: crate::retail_physics::AdditiveReceiver,
+    retail_accel_modifiers: crate::retail_physics::AdditiveReceiver,
+    base_target_speed: [f64; 3],
+    active_target_speed_skills: Vec<ActiveSkill>,
+    active_current_speed_skills: Vec<ActiveSkill>,
+    active_accel_skills: Vec<ActiveSkill>,
+    /// Doc: Lane Move Speed Up (ability type 28) -- not a modifier added on
+    /// activation; while active AND the horse moved lane on the PREVIOUS
+    /// frame, MoveLaneModifier = sqrt(0.0002*Power) is added to target
+    /// speed each such tick (see update_target_speed).
+    active_lane_speed_skills: Vec<ActiveSkill>,
+    active_aux_skills: Vec<ActiveSkill>,
+    pub(crate) cp_accel_token: Option<u64>,
+    /// v8 conserve power accumulation (see update_retail_pace).
+    pub(crate) cp_acc: f64,
+    pub(crate) cp_struggle: bool,
+    pub(crate) cp_kakari: bool,
+    experimental_later_stamina_mechanics: bool,
+    spot_struggle_active: bool,
+    pub spot_struggle_started: bool,
+    spot_struggle_distance_exited: bool,
+    spot_struggle_cutoff_latched: bool,
+    /// Every same-style runner has passed the entry cutoff; positions never
+    /// decrease, so no group can start and the entry scan is skipped.
+    spot_struggle_entry_closed: bool,
+    duel_active: bool,
+    duel_continuous_timer: f64,
+    duel_proximity: BTreeMap<usize, f64>,
+    duel_target_index: Option<usize>,
+    pub compete_fight_count: i32,
+    pub activate_count: [i32; 3],
+    pub activate_total_at_tick_start: i32,
+    /// v14 retail: own activations counted during the previous tick (is_activate_any_skill).
+    pub activate_count_previous_tick: i32,
+    pub activate_count_last_frame: i32,
+    /// v70 retail is_activate_any_skill: own skill ids activated in the previous tick and so far
+    /// in this tick, in activation order.
+    pub activated_ids_previous_tick: Vec<i64>,
+    pub activated_ids_this_tick: Vec<i64>,
+    /// v74: highest skill id whose turn in this tick's skill pass has been taken.
+    additional_turn_floor: i64,
+    unapplied_running_skills: usize,
+    retiring_additional_skills: bool,
+    pending_overtakes: usize,
+    running_skills: Vec<RunningSkill>,
+    waiting_skill_cooldowns: BTreeMap<String, (String, usize, f64)>,
     random_any_request: f64,
     random_gold_request: f64,
-    retail_initializing: bool,
-    pub(crate) retail_startup_repeat: bool,
-    retail_stat_values: [Option<f32>; 5],
     pub(crate) random_gold_reservations: BTreeSet<String>,
-    random_active_details: BTreeMap<(String, usize), Timer>,
-    waiting_skill_cooldowns: BTreeMap<String, (String, usize, f64)>,
+    pub pending_removal: BTreeSet<String>,
     /// Advanced on every change to a cooldown map; see `CooldownCache`.
     cooldown_generation: u64,
     /// Skills sorted by trigger position, so the per-tick scan only looks at
@@ -514,6 +619,22 @@ pub struct RaceSolver {
     /// unfired skill on all ~1800 frames. Only valid when `pending_removal`
     /// can never be populated -- see `armed_scan`'s construction-time check.
     armed_scan: bool,
+    pub pending_skills: Vec<PendingSkill>,
+    skill_scan: SkillScanIndex,
+    pub(crate) section_modifier: Vec<f64>,
+    pub(crate) retail: Option<RetailRuntimeState>,
+    pub(crate) cp_clean: crate::conserve_power::ConservePowerState,
+    // Rarely read during a tick.
+    modifier_token_counter: u64,
+    pub race_context: RaceContext,
+    pub pacer: Option<Box<RaceSolver>>,
+    pub rng: Rule30CARng,
+    pub gate_index: i32,
+    pub initial_ability_activations: Vec<(i32, f64)>,
+    retail_initializing: bool,
+    pub(crate) retail_startup_repeat: bool,
+    retail_stat_values: [Option<f32>; 5],
+    random_active_details: BTreeMap<(String, usize), Timer>,
     /// Parallel to `pending_skills`: `pending_seq[j]` is the original
     /// insertion-order sequence number of `pending_skills[j]`. Stays sorted
     /// ascending as items are removed (both shrink together), which is what
@@ -526,7 +647,6 @@ pub struct RaceSolver {
     /// (trigger_start, seq) for not-yet-armed skills, sorted descending by
     /// trigger_start so `.pop()` yields the nearest one.
     pending_queue: Vec<(f64, usize)>,
-
     pub skill_detail_events: Vec<(String, usize, f64)>,
     pub(crate) skill_effect_events: Option<Vec<SkillEffectEvent>>,
     // Per original ability: None is unobserved, Some(empty) is selected nobody.
@@ -535,37 +655,16 @@ pub struct RaceSolver {
     pub skill_target_events: Vec<(String, usize, f64, Vec<Option<Vec<usize>>>)>,
     pub used_skills: BTreeSet<String>,
     skill_cooldowns: BTreeMap<String, f64>,
-    running_skills: Vec<RunningSkill>,
-    pending_overtakes: usize,
     pub late_corner_overtakes: usize,
     pub phase_overtakes: [usize; 3],
     pub final_corner_overtakes: usize,
-    pub overtake_target_time: f64,
     pub passing_targets: Vec<usize>,
-    pub overtake_target_no_order_up_time: f64,
-    pub overtake_target_no_order_down_time: f64,
     pub activated_green_skills: BTreeSet<String>,
     gorosi_rng: Rule30CARng,
     pace_effect_rng: Rule30CARng,
-
-    pub timers: Vec<Timer>,
-    pub accumulatetime: Timer,
-
     pub gate_roll: i64,
     pub random_lot: i64,
-    pub phase: i32,
     next_phase_transition: f64,
-
-    active_target_speed_skills: Vec<ActiveSkill>,
-    active_current_speed_skills: Vec<ActiveSkill>,
-    active_accel_skills: Vec<ActiveSkill>,
-    /// Doc: Lane Move Speed Up (ability type 28) -- not a modifier added on
-    /// activation; while active AND the horse moved lane on the PREVIOUS
-    /// frame, MoveLaneModifier = sqrt(0.0002*Power) is added to target
-    /// speed each such tick (see update_target_speed).
-    active_lane_speed_skills: Vec<ActiveSkill>,
-    active_aux_skills: Vec<ActiveSkill>,
-    pub activate_count: [i32; 3],
     pub skill_activation_observers: RefCell<BTreeMap<usize, (i32, i32)>>,
     /// v75 retail: SkillTriggerIsActivateAnySkill state per node (last value, true count)
     /// and the result of its latest check.
@@ -575,24 +674,9 @@ pub struct RaceSolver {
     // Activations past the halfway mark of the course -- the DISTANCE half,
     // not a phase; see activation_conditions' activate_count_later_half.
     pub activate_count_later_half: i32,
-    pub activate_count_last_frame: i32,
-    /// v14 retail: own activations counted during the previous tick (is_activate_any_skill).
-    pub activate_count_previous_tick: i32,
-    pub activate_total_at_tick_start: i32,
-    /// v70 retail is_activate_any_skill: own skill ids activated in the previous tick and so far
-    /// in this tick, in activation order.
-    pub activated_ids_previous_tick: Vec<i64>,
-    pub activated_ids_this_tick: Vec<i64>,
-    /// v74: highest skill id whose turn in this tick's skill pass has been taken.
-    additional_turn_floor: i64,
-    unapplied_running_skills: usize,
-    retiring_additional_skills: bool,
-
     on_skill_activate: SkillHook,
     on_skill_deactivate: SkillHook,
-
     section_length: f64,
-    pub is_pace_down: bool,
     pos_keep_min_threshold: f64,
     pos_keep_max_threshold: f64,
     pos_keep_cooldown: f64,
@@ -600,107 +684,42 @@ pub struct RaceSolver {
     pos_keep_continue_distance: f64,
     pos_keep_effect_end: f64,
     pos_keep_end: f64,
-    pos_keep_speed_coef: f64,
     pos_keep_mode: Option<PosKeepMode>,
     pos_keep_effect_exit_distance: f64,
     pos_keep_effect_start: f64,
-
     modifiers_target_speed: CompensatedAccumulator,
     modifiers_current_speed: CompensatedAccumulator,
     modifiers_accel: CompensatedAccumulator,
-    modifiers_one_frame_accel: f64,
     modifiers_special_skill_duration_scaling: f64,
     pub(crate) modifiers_kakari_chance: f64,
-
     pub start_delay: f64,
-    pub pos: f64,
-    accel: f64,
-    pub current_speed: f64,
-    pub(crate) target_speed: f64,
-    is_downhill_mode: bool,
-    pub is_last_spurt: bool,
     pub actual_last_spurt_start_time: Option<f64>,
     pub actual_last_spurt_start_distance: Option<f64>,
-
-    pub lane: f64,
-    lane_target: f64,
-    lane_change_speed: f64,
     extra_move_lane: Option<f64>,
-    pub blocked_front_timer: Cell<f64>,
-    pub blocked_side_timer: Cell<f64>,
-    pub blocked_all_timer: Cell<f64>,
-    pub infront_near_lane_timer: Cell<f64>,
-    pub behind_near_lane_timer: Cell<f64>,
-    pub behind_near_lane_set1_timer: Cell<f64>,
-    pub moved_lane_this_tick: bool,
-    pub move_lane_continue_time: f32,
-    pub move_lane_continue_direction: i32,
-
-    experimental_later_stamina_mechanics: bool,
-    spot_struggle_active: bool,
-    /// v8 conserve power accumulation (see update_retail_pace).
-    pub(crate) cp_acc: f64,
-    pub(crate) cp_clean: crate::conserve_power::ConservePowerState,
-    pub(crate) cp_struggle: bool,
-    pub(crate) cp_accel_token: Option<u64>,
-    pub(crate) cp_kakari: bool,
     pub(crate) cp_activating: bool,
-    pub spot_struggle_started: bool,
-    spot_struggle_distance_exited: bool,
-    spot_struggle_cutoff_latched: bool,
-    /// Every same-style runner has passed the entry cutoff; positions never
-    /// decrease, so no group can start and the entry scan is skipped.
-    spot_struggle_entry_closed: bool,
-    spot_struggle_timer: Timer,
     spot_struggle_modifier: f64,
     compete_spurt_active: bool,
-    compete_spurt_timer: Timer,
-    compete_spurt_cooldown: Timer,
+    compete_spurt_timer: Cell<f64>,
+    compete_spurt_cooldown: Cell<f64>,
     compete_spurt_modifier: f64,
     secure_lead_active: bool,
-    secure_lead_timer: Timer,
-    secure_lead_cooldown: Timer,
+    secure_lead_timer: Cell<f64>,
+    secure_lead_cooldown: Cell<f64>,
     secure_lead_modifier: f64,
     stamina_keep_active: bool,
-    duel_continuous_timer: f64,
-    duel_proximity: BTreeMap<usize, f64>,
-    duel_target_index: Option<usize>,
-    duel_active: bool,
     // Experimental first-assignment duel groups; not recovered server semantics.
     duel_group: Option<usize>,
-    pub compete_fight_count: i32,
     duel_target_speed_modifier: f64,
     duel_accel_modifier: f64,
-
-    min_speed: f64,
-    start_dash: bool,
-
     n_hills: usize,
     hill_start: Vec<f64>,
     hill_end: Vec<f64>,
-    hill_idx: i64,
     hill_rng: Vec<Rule30CARng>,
-    downhill_timer: Timer,
-    slope_per: f64,
-
-    base_target_speed: [f64; 3],
-    pub last_spurt_speed: f64,
-    pub last_spurt_transition: f64,
-    pub last_spurt_calc_count: i32,
-    pub last_spurt_calc_result: i32,
-
     pub kakari_start: f64,
     kakari_duration: f64,
-    kakari_timer: Timer,
-    pub is_kakari: bool,
-    pub rushing_mode: u8,
     position_keep_rushing: bool,
     pub temptation_count: i32,
-
-    pub(crate) section_modifier: Vec<f64>,
     base_accel: [f64; 6],
-
-
     pub order_band_in_200: Cell<Option<f64>>,
     pub order_band_in_400: Cell<Option<f64>>,
     pub order_band_in_500: Cell<Option<f64>>,
@@ -763,8 +782,8 @@ impl RaceSolver {
             .chain(self.active_accel_skills.iter())
             .chain(self.active_lane_speed_skills.iter())
             .chain(self.active_aux_skills.iter())
-            .filter(|s| s.skill_id == skill_id && s.perspective == perspective && s.duration_timer.get().is_finite())
-            .map(|s| (-s.duration_timer.get()).max(0.0))
+            .filter(|s| s.skill_id == skill_id && s.perspective == perspective && self.timers.get(s.duration_timer).is_finite())
+            .map(|s| (-self.timers.get(s.duration_timer)).max(0.0))
             .fold(0.0, f64::max)
     }
 
@@ -849,8 +868,8 @@ impl RaceSolver {
             gorosi_rng,
             pace_effect_rng,
 
-            timers: Vec::new(),
-            accumulatetime: new_timer_value(0.0),
+            timers: Timers::default(),
+            accumulatetime: Cell::new(0.0),
 
             gate_roll: 0,
             random_lot: 0,
@@ -937,15 +956,15 @@ impl RaceSolver {
             spot_struggle_distance_exited: false,
             spot_struggle_cutoff_latched: false,
             spot_struggle_entry_closed: false,
-            spot_struggle_timer: new_timer_value(0.0),
+            spot_struggle_timer: Cell::new(0.0),
             spot_struggle_modifier: 0.0,
             compete_spurt_active: false,
-            compete_spurt_timer: new_timer_value(0.0),
-            compete_spurt_cooldown: new_timer_value(0.0),
+            compete_spurt_timer: Cell::new(0.0),
+            compete_spurt_cooldown: Cell::new(0.0),
             compete_spurt_modifier: 0.0,
             secure_lead_active: false,
-            secure_lead_timer: new_timer_value(0.0),
-            secure_lead_cooldown: new_timer_value(0.0),
+            secure_lead_timer: Cell::new(0.0),
+            secure_lead_cooldown: Cell::new(0.0),
             secure_lead_modifier: 0.0,
             stamina_keep_active: false,
             duel_continuous_timer: 0.0,
@@ -965,7 +984,7 @@ impl RaceSolver {
             hill_end: Vec::new(),
             hill_idx: -1,
             hill_rng: Vec::new(),
-            downhill_timer: new_timer_value(0.0),
+            downhill_timer: Cell::new(0.0),
             slope_per: 0.0,
 
             base_target_speed: [0.0; 3],
@@ -976,7 +995,7 @@ impl RaceSolver {
 
             kakari_start: 0.0,
             kakari_duration: 0.0,
-            kakari_timer: new_timer_value(0.0),
+            kakari_timer: Cell::new(0.0),
             is_kakari: false,
             rushing_mode: 0,
             position_keep_rushing: false,
@@ -995,8 +1014,6 @@ impl RaceSolver {
             order_band_out_500: Cell::new(None),
             order_band_out_700: Cell::new(None),
         };
-
-        solver.timers.extend([solver.accumulatetime.clone(), solver.spot_struggle_timer.clone()]);
 
         // Fields set from `rng`, matching Python's exact draw order.
         // bit of a hack, see RaceSolver.ts's comment on gateRoll: n%k is
@@ -1062,7 +1079,7 @@ impl RaceSolver {
         let seq = [0.0, r1, r2, r3, 1.0];
         let idx = seq.iter().position(|&x| x > 0.45).unwrap();
         solver.kakari_duration = 3.0 * idx as f64;
-        solver.kakari_timer = solver.new_timer(0.0);
+        solver.kakari_timer.set(0.0);
         solver.is_kakari = false;
         solver.temptation_count = 0;
 
@@ -1126,32 +1143,45 @@ impl RaceSolver {
         (1u64 << 32) + self.modifier_token_counter
     }
 
-    /// Only the later stamina rules read these four timers. Register them
-    /// during race setup so both movement paths tick them exactly once.
+    /// Only the later stamina rules read their four timers, which count only
+    /// while the rules are on.
     pub(crate) fn enable_later_stamina_mechanics(&mut self) {
         if self.experimental_later_stamina_mechanics { return; }
         self.experimental_later_stamina_mechanics = true;
-        self.timers.extend([
-            self.compete_spurt_timer.clone(), self.compete_spurt_cooldown.clone(),
-            self.secure_lead_timer.clone(), self.secure_lead_cooldown.clone(),
-        ]);
     }
 
     fn new_timer(&mut self, t: f64) -> Timer {
-        let tm = new_timer_value(t);
-        self.timers.push(tm.clone());
-        tm
+        self.timers.add(t)
     }
 
-    /// Stop ticking a finished skill's duration timer. `step()` advances
-    /// every timer in `self.timers` each frame, and nothing reads a timer
-    /// again once its skill has been dropped from the active-skill lists,
-    /// so this is purely bookkeeping.
-    fn release_timer(&mut self, tm: &Timer) {
-        if let Some(pos) = self.timers.iter().position(|t| Rc::ptr_eq(t, tm)) {
-            self.timers.remove(pos);
-        }
+    /// Timers that belong to the runner itself and not to a skill.
+    #[inline]
+    fn own_timers(&self) -> impl Iterator<Item = &Cell<f64>> {
+        let later = [&self.compete_spurt_timer, &self.compete_spurt_cooldown,
+            &self.secure_lead_timer, &self.secure_lead_cooldown];
+        [&self.accumulatetime, &self.spot_struggle_timer, &self.downhill_timer, &self.kakari_timer]
+            .into_iter().chain(later.into_iter().filter(|_| self.experimental_later_stamina_mechanics))
     }
+
+    fn advance_timers(&mut self, dt: f64) {
+        for timer in self.own_timers() { timer.set(timer.get() + dt); }
+        self.timers.advance(dt);
+    }
+
+    #[inline]
+    pub(crate) fn advance_retail_timers(&mut self, dt: f32) {
+        for timer in [&self.accumulatetime, &self.spot_struggle_timer, &self.downhill_timer, &self.kakari_timer] {
+            timer.set((timer.get() as f32 + dt) as f64);
+        }
+        if self.experimental_later_stamina_mechanics {
+            for timer in self.own_timers().skip(4) { timer.set((timer.get() as f32 + dt) as f64); }
+        }
+        self.timers.advance_retail(dt);
+    }
+
+    /// Give a finished skill's duration timer back. Nothing reads a timer
+    /// again once its skill has been dropped from the active-skill lists.
+    fn release_timer(&mut self, timer: Timer) { self.timers.release(timer); }
 
     fn init_hills(&mut self) {
         // slopes must be sorted by start for the sequential-consumption
@@ -1164,7 +1194,7 @@ impl RaceSolver {
         // separate rng per hill so a downhill proc on one hill doesn't
         // affect how many times the rng is rolled on a later hill
         self.hill_rng = self.course.slopes.iter().map(|_| Rule30CARng::new(self.rng.int32(), self.rng.int32())).collect();
-        self.downhill_timer = self.new_timer(0.0);
+        self.downhill_timer.set(0.0);
 
         if self.hill_start.last() == Some(&0.0) {
             self.hill_idx = 0;
@@ -1204,14 +1234,10 @@ impl RaceSolver {
         if self.accumulatetime.get() < self.start_delay {
             let partial_frame = self.start_delay - self.accumulatetime.get();
             if partial_frame < dt {
-                for tm in &self.timers {
-                    tm.set(tm.get() + partial_frame);
-                }
+                self.advance_timers(partial_frame);
                 dt -= partial_frame;
             } else {
-                for tm in &self.timers {
-                    tm.set(tm.get() + dt);
-                }
+                self.advance_timers(dt);
                 return 0.0;
             }
         }
@@ -1228,9 +1254,7 @@ impl RaceSolver {
         let hp_ctx = HpTickCtx { is_pace_down: self.is_pace_down, is_downhill_mode: self.is_downhill_mode, is_kakari: self.is_kakari, phase: self.phase, current_speed: self.current_speed,
             is_compete_top:self.spot_struggle_active,is_runaway:self.horse.strategy==Strategy::Oonige };
         self.hp.tick(hp_ctx, dt);
-        for tm in &self.timers {
-            tm.set(tm.get() + dt);
-        }
+        self.advance_timers(dt);
         self.update_hills();
         self.update_phase();
         self.process_skill_activations(field);
@@ -1836,7 +1860,7 @@ impl RaceSolver {
         let mut retired = false;
         self.retiring_additional_skills = false;
         for i in (0..self.running_skills.len()).rev() {
-            if self.running_skills[i].timer.get() >= 0.0 {
+            if self.timers.get(self.running_skills[i].timer) >= 0.0 {
                 let runtime = &self.running_skills[i];
                 if self.retail.is_some() && runtime.numeric_skill_id > self.additional_turn_floor
                     && runtime.delayed.iter().any(|(effect, _)| matches!(effect.additional_activate, 2 | 3)) {
@@ -1845,7 +1869,7 @@ impl RaceSolver {
                 }
                 let runtime = self.running_skills.remove(i);
                 if runtime.unapplied > 0 { self.unapplied_running_skills -= 1; }
-                self.release_timer(&runtime.timer);
+                self.release_timer(runtime.timer);
                 retired = true;
             }
         }
@@ -1856,13 +1880,13 @@ impl RaceSolver {
         for runtime in &mut self.running_skills {
             if runtime.extensions >= 3 || !runtime.extend_on_overtake { continue; }
             let extension = self.course.distance / 1000.0;
-            runtime.timer.set(runtime.timer.get() - extension);
+            self.timers.set(runtime.timer, self.timers.get(runtime.timer) - extension);
             runtime.extensions += 1;
             for active in [&mut self.active_target_speed_skills, &mut self.active_current_speed_skills,
                            &mut self.active_accel_skills, &mut self.active_lane_speed_skills, &mut self.active_aux_skills] {
                 for effect in active {
                     if effect.skill_id == runtime.skill_id && effect.perspective == runtime.perspective {
-                        effect.duration_timer.set(effect.duration_timer.get() - extension);
+                        self.timers.set(effect.duration_timer, self.timers.get(effect.duration_timer) - extension);
                     }
                 }
             }
@@ -1877,7 +1901,7 @@ impl RaceSolver {
             // activation after the running skill's turn is therefore applied on the next tick.
             for runtime in &mut self.running_skills {
                 if Some(runtime.skill_id.as_str()) == exclude
-                    || (runtime.timer.get() >= 0.0 && runtime.numeric_skill_id <= self.additional_turn_floor) { continue; }
+                    || (self.timers.get(runtime.timer) >= 0.0 && runtime.numeric_skill_id <= self.additional_turn_floor) { continue; }
                 if runtime.delayed.iter().any(|(e, _)| matches!(e.additional_activate, 2 | 3)) {
                     if runtime.unapplied == 0 { self.unapplied_running_skills += 1; }
                     runtime.unapplied += 1;
@@ -1887,7 +1911,7 @@ impl RaceSolver {
         }
         let mut applications = Vec::new();
         for runtime in &mut self.running_skills {
-            if Some(runtime.skill_id.as_str()) == exclude || runtime.timer.get() >= 0.0 { continue; }
+            if Some(runtime.skill_id.as_str()) == exclude || self.timers.get(runtime.timer) >= 0.0 { continue; }
             for (effect, count) in &mut runtime.delayed {
                 let kind = effect.additional_activate;
                 if !(kind == event_type || (event_type == 2 && kind == 3)) { continue; }
@@ -1895,7 +1919,7 @@ impl RaceSolver {
                 *count += 1;
                 // Additional-activation effects last one tick beyond the running skill's
                 // remaining time (skill-mechanics-dev-01; doc 13.177).
-                applications.push((runtime.skill_id.clone(), runtime.perspective, runtime.rarity, *effect, -runtime.timer.get() + 1.0 / 15.0, runtime.detail_index));
+                applications.push((runtime.skill_id.clone(), runtime.perspective, runtime.rarity, *effect, -self.timers.get(runtime.timer) + 1.0 / 15.0, runtime.detail_index));
             }
         }
         for (id, perspective, rarity, effect, duration, detail) in applications {
@@ -1956,7 +1980,7 @@ impl RaceSolver {
                 let k = n.min(cap - (*count).min(cap));
                 *count += k;
                 for _ in 0..k {
-                    applications.push((runtime.skill_id.clone(), runtime.perspective, runtime.rarity, *effect, -runtime.timer.get() + 1.0 / 15.0, runtime.detail_index));
+                    applications.push((runtime.skill_id.clone(), runtime.perspective, runtime.rarity, *effect, -self.timers.get(runtime.timer) + 1.0 / 15.0, runtime.detail_index));
                 }
             }
         }
@@ -1982,18 +2006,18 @@ impl RaceSolver {
             self.process_skill_history(field);
         }
         for i in (0..self.active_target_speed_skills.len()).rev() {
-            if self.active_target_speed_skills[i].duration_timer.get() >= 0.0 {
+            if self.timers.get(self.active_target_speed_skills[i].duration_timer) >= 0.0 {
                 let s = self.active_target_speed_skills.remove(i);
-                self.release_timer(&s.duration_timer);
+                self.release_timer(s.duration_timer);
                 self.modifiers_target_speed.add(-s.modifier);
                 self.retail_target_modifiers.remove(s.token);
                 self.call_deactivate_hook(&s.skill_id, s.perspective);
             }
         }
         for i in (0..self.active_current_speed_skills.len()).rev() {
-            if self.active_current_speed_skills[i].duration_timer.get() >= 0.0 {
+            if self.timers.get(self.active_current_speed_skills[i].duration_timer) >= 0.0 {
                 let s = self.active_current_speed_skills.remove(i);
-                self.release_timer(&s.duration_timer);
+                self.release_timer(s.duration_timer);
                 self.modifiers_current_speed.add(-s.modifier);
                 if s.natural_deceleration {
                     self.modifiers_one_frame_accel += s.modifier;
@@ -2002,26 +2026,26 @@ impl RaceSolver {
             }
         }
         for i in (0..self.active_accel_skills.len()).rev() {
-            if self.active_accel_skills[i].duration_timer.get() >= 0.0 {
+            if self.timers.get(self.active_accel_skills[i].duration_timer) >= 0.0 {
                 let s = self.active_accel_skills.remove(i);
-                self.release_timer(&s.duration_timer);
+                self.release_timer(s.duration_timer);
                 self.modifiers_accel.add(-s.modifier);
                 self.retail_accel_modifiers.remove(s.token);
                 self.call_deactivate_hook(&s.skill_id, s.perspective);
             }
         }
         for i in (0..self.active_lane_speed_skills.len()).rev() {
-            if self.active_lane_speed_skills[i].duration_timer.get() >= 0.0 {
+            if self.timers.get(self.active_lane_speed_skills[i].duration_timer) >= 0.0 {
                 let s = self.active_lane_speed_skills.remove(i);
-                self.release_timer(&s.duration_timer);
+                self.release_timer(s.duration_timer);
                 self.call_deactivate_hook(&s.skill_id, s.perspective);
             }
         }
 
         for i in (0..self.active_aux_skills.len()).rev() {
-            if self.active_aux_skills[i].duration_timer.get() >= 0.0 {
+            if self.timers.get(self.active_aux_skills[i].duration_timer) >= 0.0 {
                 let effect = self.active_aux_skills.remove(i);
-                self.release_timer(&effect.duration_timer);
+                self.release_timer(effect.duration_timer);
                 self.call_deactivate_hook(&effect.skill_id, effect.perspective);
             }
         }
@@ -2437,14 +2461,14 @@ impl RaceSolver {
         if self.waiting_skill_cooldowns.contains_key(key) {return CooldownState::Blocked;}
         let fixed=self.skill_cooldowns.get(key);
         if fixed==Some(&f64::INFINITY) {return CooldownState::Blocked;}
-        if let Some(timer)=self.retail.as_ref().and_then(|r|r.skill_cooldowns.get(key)) {return CooldownState::Timer(timer.clone());}
+        if let Some(timer)=self.retail.as_ref().and_then(|r|r.skill_cooldowns.get(key)) {return CooldownState::Timer(*timer);}
         CooldownState::Until(*fixed.unwrap_or(&-1.))
     }
 
     fn cooldown_state_ready(&self,state:&CooldownState)->bool {
         match state {
             CooldownState::Blocked => false,
-            CooldownState::Timer(timer) => timer.get()>=0.,
+            CooldownState::Timer(timer) => self.timers.get(*timer)>=0.,
             CooldownState::Until(until) => self.accumulatetime.get()>=*until,
         }
     }
@@ -2471,7 +2495,7 @@ impl RaceSolver {
         let is_expired = |(sid, detail, _): &(String, usize, f64)| {
             !self.running_skills.iter().any(|r| r.detail_index == *detail && r.skill_id == *sid)
                 && !self.random_active_details.iter()
-                    .any(|((id, d), t)| d == detail && id == sid && t.get() < 0.0)
+                    .any(|((id, d), t)| d == detail && id == sid && self.timers.get(*t) < 0.0)
         };
         // Usually every waiting skill is still running; skip the collection.
         if !self.waiting_skill_cooldowns.values().any(is_expired) { return; }
@@ -2488,7 +2512,7 @@ impl RaceSolver {
         self.cooldown_generation += 1;
         if self.retail.is_some() {
             let remaining=(duration as f32)*(self.course.distance as f32/1000.);
-            if let Some(timer)=self.retail.as_ref().unwrap().skill_cooldowns.get(&key) {timer.set(-remaining as f64);}
+            if let Some(&timer)=self.retail.as_ref().unwrap().skill_cooldowns.get(&key) {self.timers.set(timer,-remaining as f64);}
             else {let timer=self.new_timer(-remaining as f64);self.retail.as_mut().unwrap().skill_cooldowns.insert(key,timer);}
         } else {self.skill_cooldowns.insert(key,self.accumulatetime.get()+duration*self.course.distance/1000.);}
     }
@@ -2713,7 +2737,7 @@ impl RaceSolver {
         }
         if runtime_duration > 0.0 {
             let key = (skill_id.to_string(), detail_index);
-            if let Some(timer) = self.random_active_details.get(&key) {timer.set(-runtime_duration);}
+            if let Some(&timer) = self.random_active_details.get(&key) {self.timers.set(timer, -runtime_duration);}
             else {let timer = self.new_timer(-runtime_duration); self.random_active_details.insert(key,timer);}
         }
         let extend_on_overtake = effects.iter().any(|ef| ef.duration_usage == 4);
@@ -2768,7 +2792,7 @@ impl RaceSolver {
                 && !excluded.contains(&sk.skill_id)
                 && (matches!(sk.rarity, SkillRarity::Gold | SkillRarity::Evolution) || (include_white && sk.rarity == SkillRarity::White)) && !self.pending_removal.contains(&sk.cooldown_key)
                 && (if self.retail.is_some() {self.skill_cooldown_ready(&sk.cooldown_key)
-                    && !self.random_active_details.iter().any(|((sid,_),timer)| sid == &sk.skill_id && timer.get() < 0.0)
+                    && !self.random_active_details.iter().any(|((sid,_),timer)| sid == &sk.skill_id && self.timers.get(*timer) < 0.0)
                     && !self.running_skills.iter().any(|r|r.skill_id == sk.skill_id)}
                     else {!self.used_skills.contains(&sk.skill_id)})
                 && sk.effects.iter().all(|ef| ef.base_duration >= 0.0 && ef.effect_type as i32 > SkillType::WisdomUp as i32
@@ -3858,9 +3882,9 @@ mod movement_tests {
             if expected > 0 {
                 let bonus = &s.active_target_speed_skills[0];
                 assert_eq!(bonus.modifier, 0.02675);
-                assert!(bonus.duration_timer.get() < 0.);
-                assert!(bonus.duration_timer.get() > -0.0666);
-                for bonus in &s.active_target_speed_skills { bonus.duration_timer.set(0.); }
+                assert!(s.timers.get(bonus.duration_timer) < 0.);
+                assert!(s.timers.get(bonus.duration_timer) > -0.0666);
+                for bonus in &s.active_target_speed_skills { s.timers.set(bonus.duration_timer, 0.); }
                 s.expire_skill_effects(None);
                 assert!(s.active_target_speed_skills.is_empty());
             }
@@ -3989,9 +4013,10 @@ mod movement_tests {
     }
 
     fn force_lane(s: &mut RaceSolver, target: f64) {
+        let duration_timer = s.new_timer(-1000.0);
         s.active_aux_skills.push(ActiveSkill {
             token: 0, skill_id: "test-lane".into(), perspective: Perspective::Self_,
-            duration_timer: new_timer_value(-1000.0), modifier: target,
+            duration_timer, modifier: target,
             natural_deceleration: false, effect_type: SkillType::SetTargetLane,
         });
     }
