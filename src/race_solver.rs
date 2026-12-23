@@ -684,6 +684,9 @@ pub struct RaceSolver {
     pub race_context: RaceContext,
     /// Speed has mattered, which it does from the last third on. See `variants.rs`.
     pub(crate) late_stats_read: Cell<bool>,
+    /// Whether reaching the last third can distinguish the followed runners
+    /// even when every one can afford the same spurt.
+    different_late_speed: bool,
     pub pacer: Option<Box<RaceSolver>>,
     pub rng: Rule30CARng,
     pub gate_index: i32,
@@ -895,6 +898,7 @@ impl RaceSolver {
             initial_ability_activations: Vec::new(),
             race_context: Default::default(),
             late_stats_read: Cell::new(false),
+            different_late_speed: false,
 
             pending_skills: skills,
             skill_scan: SkillScanIndex::default(),
@@ -3265,12 +3269,13 @@ impl RaceSolver {
         if retail_partner {
             match &self.hp {
                 HpPolicy::Game(hp) => {
-                    hp.note_read();
-                    if cfg!(feature = "experimental-duel-hp") {
-                        (hp.hp as f32 * 100.0_f32) / (hp.max_hp as f32) < 5.0_f32
-                    } else {
-                        (hp.hp as f32 / hp.max_hp as f32) < 0.05_f32
-                    }
+                    hp.test_amount(|left, max| {
+                        if cfg!(feature = "experimental-duel-hp") {
+                            (left as f32 * 100.0_f32) / (max as f32) < 5.0_f32
+                        } else {
+                            (left as f32 / max as f32) < 0.05_f32
+                        }
+                    })
                 },
                 _ => self.hp.hp_ratio_remaining() < 0.05,
             }
@@ -3339,7 +3344,11 @@ impl RaceSolver {
         let mut nearby = None;
         let mut eligible = None;
         let mut ready: Option<usize> = None;
-        let qualifies = |other: &RaceSolver, j: usize| self.hp.hp_ratio_remaining() >= 0.15 && other.hp.hp_ratio_remaining() >= 0.15
+        let enough_hp = |s: &RaceSolver| match &s.hp {
+            HpPolicy::Game(hp) => hp.test_amount(|left, max| (left / max).max(0.) >= 0.15),
+            HpPolicy::Noop => true,
+        };
+        let qualifies = |other: &RaceSolver, j: usize| enough_hp(self) && enough_hp(other)
             // v34: retail gates on the observed speed (current-speed
             // effects included), as Hakuraku rust-v1.0.31 case t1 shows.
             && (other.retail.as_ref().map_or(other.current_speed, |r| r.duel_preupdate_speed as f64)

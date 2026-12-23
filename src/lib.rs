@@ -892,6 +892,23 @@ impl Race {
     }).collect();
     let mut field = RaceField::new(solvers);
     field.player_horse_index = spec.player_horse_index;
+    if retail_runtime {
+        // Without equipped skills, raw power cannot change. The built-in
+        // conserve-power release then has the same eligibility all race.
+        field.skip_skills = !spec.experimental_later_stamina_mechanics
+            && spec.horses.iter().all(|horse| horse.skills.is_empty())
+            && field.solvers.iter().all(|s| s.borrow().horse.raw_power <= 1200.);
+        // The two built-in effects use no lane timers. Check all alternatives,
+        // including prerequisites and skills that can only fire by reservation.
+        let observes = |expr: &str| expr.contains("near_lane_time") || expr.contains("blocked_")
+            || expr.contains("overtake_target");
+        field.track_lane_timers = race_solver_builder::with_skill_table(|table| {
+            spec.horses.iter().flat_map(|horse| &horse.skills).any(|(id, _, _)| {
+                table.get(id).is_none_or(|def| def.alternatives.iter().any(|alt|
+                    observes(&alt.condition) || alt.precondition.as_deref().is_some_and(observes)))
+            })
+        });
+    }
     // Research-only UpdateFirstHorse candidate, disabled unless requested.
     if startup_pass {
         field.step_all(0., &(0..field.n).collect::<Vec<_>>());
@@ -939,7 +956,9 @@ impl Race {
          if shown { s.rushing_mode as f64 } else { 0.0 }, blocker as f64]
     }
 
-    fn tick(&mut self) {
+    /// Only worker replies use stadium scores and competition records.
+    /// Outcome-only simulations still record every skill and finish.
+    fn tick<const REPLAY: bool>(&mut self) {
         let Race { field, log, retail_runtime, dt, course, rushing_scores, positioning_scores, score_styles, finished,
             finished_step, competition_events, duel_counts, spot_started, player_last_spurt_t, t, active, remaining,
             prev_pos, .. } = self;
@@ -948,13 +967,15 @@ impl Race {
         log.place_started(field);
         for &i in active.iter() {
             let s = field.solvers[i].borrow();
-            rushing_scores[i].update(s.is_kakari, dt);
-            // step_all saves the ranks from before CalcHorseOrder. The scorer
-            // only consults them when the newly committed phase changes.
-            let phase = s.retail.as_ref().map_or(s.phase, |r| r.phase as i32);
-            if positioning_scores[i].phase_changed(phase) {
-                let leader = stadium_score::is_style_leader(&score_styles, i, |j| field.previous_order_of(j));
-                positioning_scores[i].update(phase, Some(leader));
+            if REPLAY {
+                rushing_scores[i].update(s.is_kakari, dt);
+                // step_all saves the ranks from before CalcHorseOrder. The scorer
+                // only consults them when the newly committed phase changes.
+                let phase = s.retail.as_ref().map_or(s.phase, |r| r.phase as i32);
+                if positioning_scores[i].phase_changed(phase) {
+                    let leader = stadium_score::is_style_leader(&score_styles, i, |j| field.previous_order_of(j));
+                    positioning_scores[i].update(phase, Some(leader));
+                }
             }
             if finished[i].is_some() { continue; }
             let pos = s.pos;
@@ -978,7 +999,9 @@ impl Race {
         }
         // Type 5 is CompeteFight. Emit only real count increments, never every
         // active tick or a synthetic event when a horse crosses the finish.
-        if retail_runtime {
+        if !REPLAY {
+            field.competition_starts.borrow_mut().clear();
+        } else if retail_runtime {
             field.order_competition_records();
             for (kind, i) in field.competition_starts.borrow_mut().drain(..) {
                 competition_events.push((*t + dt, kind, i));
@@ -999,7 +1022,7 @@ impl Race {
                 duel_counts[i] = count;
             }
         }
-        if player_last_spurt_t.is_none() && n > 0 && field.solvers[field.player_horse_index].borrow().is_last_spurt {
+        if REPLAY && player_last_spurt_t.is_none() && n > 0 && field.solvers[field.player_horse_index].borrow().is_last_spurt {
             *player_last_spurt_t = Some(*t + dt);
         }
         if !retail_runtime && *remaining < active.len() {
@@ -1294,7 +1317,7 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
         if retail_runtime { frames.capture(0., |i| race.sample(i))?; }
     }
     while race.running() {
-        race.tick();
+        race.tick::<true>();
         // Record every tick unconditionally -- real captured finish spreads
         // can exceed a flat "winner + grace seconds" cutoff (an 18-horse
         // field with a wide stat spread can spread 10+ seconds), and the

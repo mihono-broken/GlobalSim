@@ -160,6 +160,24 @@ pub(super) struct TickBuffers {
 }
 
 impl RaceField {
+    fn run_retail_skills(&self, indices: &[usize]) {
+        let probing = !self.probes.borrow().is_empty();
+        for priority in (0..=i32::from(self.has_priority_one)).rev() {
+            for &i in indices {
+                let mut s = self.solvers[i].borrow_mut();
+                if probing && i == self.player_horse_index {
+                    let before = s.activations();
+                    self.probe(&s, priority, true);
+                    if !s.skip_skill_priority(priority, self) { s.process_skill_priority(Some(priority), Some(self)); }
+                    if s.activations() != before { self.probe(&s, priority, false); }
+                    continue;
+                }
+                if !s.skip_skill_priority(priority, self) { s.process_skill_priority(Some(priority), Some(self)); }
+            }
+        }
+        self.flush_skill_effects();
+    }
+
     pub(super) fn step_all_retail(&self, dt: f32, indices: &[usize]) {
         let mut buffers = self.retail_tick.borrow_mut();
         let TickBuffers { before, live, roster, peers, points, advanced, positions, lanes, near_lane, blocking,
@@ -168,6 +186,7 @@ impl RaceField {
         points.clear();
         let mut straight = 0_u32;
         let mut any_straight = false;
+        let mut any_finished = false;
         // Every lane cache sees the same pre-movement field.
         before.n = self.n.min(CAPACITY);
         for (i, cell) in self.solvers.iter().enumerate() {
@@ -175,6 +194,7 @@ impl RaceField {
             let on_straight = !s.course.corners.is_empty() && s.course.straights.last()
                 .is_some_and(|r| r.start <= s.pos && s.pos < r.end);
             any_straight |= on_straight;
+            any_finished |= s.pos >= s.course.distance;
             points.push((s.pos as f32, s.lane as f32, on_straight));
             if i >= CAPACITY { continue; }
             straight |= u32::from(on_straight) << i;
@@ -237,47 +257,43 @@ impl RaceField {
                 .borrow_mut()
                 .prepare_retail_tick(dt, Some(self), false);
         }
-        let probing = !self.probes.borrow().is_empty();
-        for priority in (0..=i32::from(self.has_priority_one)).rev() {
-            for &i in indices {
-                let mut s = self.solvers[i].borrow_mut();
-                if probing && i == self.player_horse_index {
-                    let before = s.activations();
-                    self.probe(&s, priority, true);
-                    if !s.skip_skill_priority(priority, self) { s.process_skill_priority(Some(priority), Some(self)); }
-                    if s.activations() != before { self.probe(&s, priority, false); }
-                    continue;
-                }
-                if !s.skip_skill_priority(priority, self) { s.process_skill_priority(Some(priority), Some(self)); }
-            }
-        }
-        self.flush_skill_effects();
+        if !self.skip_skills { self.run_retail_skills(indices); }
         // Skills have now finished their whole-field pass. Keep live rows
         // current in movement order: later runners must see earlier moves.
         // `before` still has the pre-skill observations, while the live rows
         // include immediate stat changes and moves as each runner steps.
-        let indexed_passing = self.n <= 128;
+        let track = self.track_lane_timers;
+        let indexed_passing = track && self.n <= 128;
         if indexed_passing { passing.rank(&self.order.borrow()); }
         let mut finishers = 0_u32;
-        live.n = before.n;
-        for (i, cell) in self.solvers.iter().enumerate() {
-            let s = cell.borrow();
-            let horse = s.retail_live_horse();
-            let finished = s.pos >= s.course.distance;
-            if indexed_passing && (cfg!(test) || !passing.ready) {
-                passing.update(i, &s.retail.as_ref().unwrap().lane.targets);
+        if self.skip_skills && reuse_blocking && !any_finished {
+            // No skill can change a target speed or move a runner between
+            // observation and movement. Both passes start from identical rows.
+            *live = *before;
+            // The scalar reference reads finish status from the column
+            // that the duel pass used for final-straight membership.
+            #[cfg(test)] for row in points.iter_mut() { row.2 = false; }
+        } else {
+            live.n = before.n;
+            for (i, cell) in self.solvers.iter().enumerate() {
+                let s = cell.borrow();
+                let horse = s.retail_live_horse();
+                let finished = s.pos >= s.course.distance;
+                if indexed_passing && (cfg!(test) || !passing.ready) {
+                    passing.update(i, &s.retail.as_ref().unwrap().lane.targets);
+                }
+                // The lane query included finishers on both sides. Blocking
+                // timers exclude finishers on the side and observe post-skill
+                // coordinates, so any change invalidates the entire sample.
+                reuse_blocking &= !finished && points[i].0 == horse.point.position
+                    && points[i].1 == horse.point.lane;
+                points[i] = (horse.point.position, horse.point.lane, finished);
+                if i >= CAPACITY { continue; }
+                finishers |= u32::from(finished) << i;
+                live.set(i, horse);
             }
-            // The lane query included finishers on both sides. Blocking
-            // timers exclude finishers on the side and observe post-skill
-            // coordinates, so any change invalidates the entire sample.
-            reuse_blocking &= !finished && points[i].0 == horse.point.position
-                && points[i].1 == horse.point.lane;
-            points[i] = (horse.point.position, horse.point.lane, finished);
-            if i >= CAPACITY { continue; }
-            finishers |= u32::from(finished) << i;
-            live.set(i, horse);
+            passing.ready = true;
         }
-        passing.ready = true;
         let live_fits = self.n <= CAPACITY && (reuse_blocking || live.finite());
         let by_rows = fits && known == everyone;
         for &i in indices {
@@ -296,7 +312,7 @@ impl RaceField {
                 assert_eq!(side, inner || outer);
             }
             s.retail.as_mut().unwrap().front_blocker = front;
-            s.update_retail_blocking(dt as f64, side);
+            if track { s.update_retail_blocking(dt as f64, side); }
             s.find_retail_place();
         }
         advanced.clear();
@@ -338,6 +354,7 @@ impl RaceField {
                 if indexed_passing { passing.rebuild(self); }
             }
             advanced.push((i, elapsed));
+            if !track { continue; }
             let overtake_times = if indexed_passing {
                 let s = self.solvers[i].borrow();
                 let targeted = passing.incoming[i] & passing.behind[i] != 0;
@@ -395,7 +412,7 @@ impl RaceField {
                 self.solvers[i].borrow_mut().latch_active_spot_cutoff();
             }
         }
-        {
+        if track {
             // Next to whom each runner is in rank: whether the one ahead is near,
             // the one behind is near, and the one behind is in the wider corridor.
             near_lane.clear();
@@ -424,9 +441,17 @@ impl RaceField {
                 #[cfg(test)] assert_eq!(s.near_lane_timers(), expected);
                 s.update_competition_mechanics(elapsed, Some(self));
             }
+        } else {
+            for &(i, elapsed) in advanced.iter() {
+                if elapsed > 0. {
+                    self.solvers[i].borrow_mut().update_competition_mechanics(elapsed, Some(self));
+                }
+            }
         }
         self.update();
-        self.flush_skill_effects();
-        self.cache_skill_activations();
+        if !self.skip_skills {
+            self.flush_skill_effects();
+            self.cache_skill_activations();
+        }
     }
 }

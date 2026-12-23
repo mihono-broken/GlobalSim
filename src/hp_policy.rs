@@ -185,6 +185,19 @@ impl GameHpState {
         if let Some(others) = &self.others { others.told_apart.set(true); }
     }
 
+    /// A threshold matters only when the runners disagree on which side
+    /// they are on. Continue charging each runner its own float32 HP.
+    #[inline]
+    pub(crate) fn test_amount(&self, test: impl Fn(f64, f64) -> bool) -> bool {
+        let result = test(self.hp, self.max_hp);
+        if let Some(others) = &self.others {
+            if others.hp.iter().any(|&(hp, max)| test(hp, max) != result) {
+                others.told_apart.set(true);
+            }
+        }
+        result
+    }
+
     /// Change the HP and all others in the same way.
     #[inline]
     fn change(&mut self, amount: impl Fn(f64, f64) -> f64) {
@@ -260,6 +273,7 @@ impl GameHpState {
         modifier
     }
 
+    #[inline(always)]
     fn hp_per_second(&self, ctx: HpTickCtx, velocity: f64) -> f64 {
         if let Some(retail)=&self.retail {
             let rate=retail.parameters.hp_state_rate(RetailHpFlags{rushing:ctx.is_kakari,competing:ctx.is_compete_top,
@@ -323,15 +337,27 @@ impl GameHpState {
     /// kakari), matching the Python port's `_LastLegState` literal exactly.
     pub fn get_last_spurt_pair(&mut self, pos: f64, max_speed: f64, base_target_speed2: f64) -> (f64, f64) {
         let lastleg = HpTickCtx { is_pace_down: false, is_downhill_mode: false, is_kakari: false, phase: 2, current_speed: 0.0, is_compete_top:false, is_runaway:false };
-        self.note_read();
         if let Some(retail)=&self.retail {
             let input=retail_spurt::Input {distance:self.distance as f32,position:pos as f32,hp:self.hp as f32,
                 max_speed:max_speed as f32,base_speed:base_target_speed2 as f32,wisdom:retail.wisdom};
-            let plan=retail_spurt::choose(input,retail_spurt::SearchParameters::default(),
-                |speed| self.hp_per_second(lastleg,speed as f64) as f32,&mut *retail.random.borrow_mut());
+            let consumption = |speed: f32| self.hp_per_second(lastleg, speed as f64) as f32;
+            let parameters = retail_spurt::SearchParameters::default();
+            // Result 1 uses no RNG and always starts here at maximum speed.
+            // Only share that path. A search, even one ending at the same
+            // speed, may have consumed a different number of draws.
+            if self.others.is_some() {
+                let remaining = input.remaining(parameters);
+                let base = input.base_hp(remaining, consumption(input.base_speed));
+                let full = input.full_hp(remaining, consumption(input.max_speed));
+                if !self.test_amount(|hp, _| hp as f32 >= base && hp as f32 >= full) {
+                    self.note_read();
+                }
+            }
+            let plan=retail_spurt::choose(input,parameters,consumption,&mut *retail.random.borrow_mut());
             self.last_retail_spurt_plan=Some(plan);
             return (plan.start as f64,plan.speed as f64);
         }
+        self.note_read();
         let max_dist = self.distance - phase_start(self.distance, 2);
         let s = (max_dist - 60.0) / max_speed;
         if self.hp >= self.hp_per_second(lastleg, max_speed) * s {

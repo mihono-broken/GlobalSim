@@ -148,7 +148,7 @@ impl PreparedRace {
     /// Run the race to its end.
     pub(crate) fn finish(&self, mut race: Race) -> RaceOutcome {
         self.with_skills(|| {
-            while race.running() { race.tick(); }
+            while race.running() { race.tick::<false>(); }
             race.outcome()
         })
     }

@@ -8,7 +8,8 @@
 //!
 //! Speed and stamina matter for the first time in the last third of a race,
 //! unless a skill asks for HP before. Until then, the shared race only keeps
-//! count of the HP that each of the others has left.
+//! count of the HP that each of the others has left. If only stamina differs,
+//! they can continue together through a full spurt while all HP tests agree.
 //!
 //! Races that cannot share a beginning run on their own, with the same result.
 use crate::race_solver::{LateStats, PendingSkill, Probe, StartState};
@@ -98,6 +99,10 @@ fn join(families: &mut Vec<Family>, race: Race, index: usize, extra: &BTreeSet<S
     let probes = extras.into_iter().map(|skill| Probe { race: index, skill });
     match families.iter_mut().find(|family| family.start == start) {
         Some(family) => {
+            // Probes can observe the whole history, including ticks before
+            // their activation window. Include every member before we start.
+            family.race.field.track_lane_timers |= race.field.track_lane_timers;
+            family.race.field.skip_skills &= race.field.skip_skills;
             family.members.push(member);
             family.probes.extend(probes);
         }
@@ -144,7 +149,7 @@ impl Family {
                 since_copy = 0;
             }
             since_copy += 1;
-            shared.with_skills(|| race.tick());
+            shared.with_skills(|| race.tick::<false>());
             let mut leaving = race.field.take_activated();
             if !late.is_empty() && race.field.solvers[player].borrow().late_stats_told_apart() {
                 late.clear();
@@ -286,6 +291,45 @@ mod tests {
             assert!(join(&mut families, race, index, &extra).is_ok());
         }
         families.iter().map(|family| family.members.iter().map(|member| member.index).collect()).collect()
+    }
+
+    #[test]
+    fn lane_history_covers_prerequisites_and_variant_probes() {
+        // 100051 reads proximity in a prerequisite, 200731 reads passing
+        // time, and 100221 reads side blocking. 200331 uses none of them.
+        for (skills, track) in [(&[][..], false), (&["200331"], false), (&["100051"], true),
+            (&["200731"], true), (&["100221"], true)] {
+            let mut prepared = race(skills, 1000., 1000., true);
+            let mut start = prepared.start(5).unwrap();
+            assert_eq!(start.field.track_lane_timers, track);
+            assert_eq!(start.field.skip_skills, skills.is_empty());
+            if !track {
+                let optimized = prepared.finish(start.fork());
+                start.field.track_lane_timers = true;
+                start.field.skip_skills = false;
+                assert_eq!(optimized, prepared.finish(start));
+            }
+        }
+        let mut families = Vec::new();
+        for (i, skills) in [vec![], vec!["100221"]].iter().enumerate() {
+            let start = race(skills, 1000., 1000., false).start(5).unwrap();
+            let extra = skills.iter().map(|id| id.to_string()).collect();
+            assert!(join(&mut families, start, i, &extra).is_ok());
+        }
+        assert_eq!(families.len(), 1);
+        assert!(families[0].race.field.track_lane_timers);
+        assert!(!families[0].race.field.skip_skills);
+    }
+
+    #[test]
+    fn stamina_variants_match_independent_spurts_and_exhaustion() {
+        let extra = BTreeSet::new();
+        for stamina in [[1300., 1200., 1100.], [1100., 400., 700.], [400., 1100., 500.]] {
+            let mut races = stamina.map(|value| race(&[], 1000., value, true));
+            let single: Vec<_> = races.iter_mut().map(|r| r.outcome(5)).collect();
+            let mut variants: Vec<_> = races.iter_mut().map(|race| Variant { race, extra_skills: &extra }).collect();
+            assert_eq!(run_variants(&mut variants, 5), single);
+        }
     }
 
     #[test]

@@ -182,6 +182,9 @@ impl TargetState {
         };
         let (position, lane) = (Four::splat(owner.position), Four::splat(owner.lane));
         let others = !(1_u32 << owner_index);
+        // Collect nearby runners in the same pass as the visibility cone.
+        let reach = Four::splat(p.block.front_distance.max(p.block.side_distance));
+        let mut near = 0;
         let mut visible = 0;
         if c.vision > 0. {
             // The cone's width without its rounding steps, which is off by far
@@ -193,6 +196,7 @@ impl TargetState {
             let mut k = 0;
             while k < rows.n {
                 let gap = Four::load(&rows.position, k).sub(position);
+                near |= gap.abs().lt(reach).bits() << k;
                 let ahead = zero.le(gap).and(gap.le(vision));
                 let room = gap.mul(slope).add(start).sub(Four::load(&rows.lane, k).sub(lane).abs());
                 visible |= ahead.and(margin.le(room)).bits() << k;
@@ -205,14 +209,15 @@ impl TargetState {
                 visible = visible & !(1 << j) | u32::from(within) << j;
             }
             visible &= others;
+        } else {
+            near = rows.find(|k| Four::load(&rows.position, k).sub(position).abs().lt(reach));
         }
         if self.visible_bits != Some(visible) {
             self.visible.clear();
             self.visible.extend(ones(visible).map(|j| among_others(j, owner_index)));
             self.visible_bits = Some(visible);
         }
-        let reach = Four::splat(p.block.front_distance.max(p.block.side_distance));
-        let near = rows.find(|k| Four::load(&rows.position, k).sub(position).abs().lt(reach)) & others;
+        near &= others;
         let mut front = None;
         let mut nearest = f32::INFINITY;
         let mut side_blocked = false;
@@ -385,10 +390,14 @@ impl TargetState {
         // `is_target_with_block_check` for everyone. A peer's blocker is any
         // runner in front of it, and the owner still stands where it was seen.
         let (position, speed) = (Four::splat(owner.position), Four::splat(c.owner.speed));
-        let (one, twenty, zero) = (Four::splat(1.), Four::splat(20.), Four::splat(0.));
+        // The exact test below accepts a catch within 15 seconds. At 16
+        // seconds even rounding the division cannot admit the runner. Scaling
+        // by a power of two is exact (or overflows to a conservative infinity).
+        let (one, twenty, sixteen) = (Four::splat(1.), Four::splat(20.), Four::splat(16.));
         let faster = observed.find(|k| {
             let gap = Four::load(&observed.position, k).sub(position);
-            one.le(gap).and(gap.le(twenty)).and(zero.lt(speed.sub(Four::load(&observed.speed, k))))
+            let reach = speed.sub(Four::load(&observed.speed, k)).mul(sixteen);
+            one.le(gap).and(gap.le(twenty)).and(gap.le(reach))
         });
         // Nobody else can stay a target or become one.
         let asked = visible | self.targets.iter().fold(0, |bits, &i| bits | 1 << in_field(i, at));
@@ -403,19 +412,25 @@ impl TargetState {
             let j = in_field(front, at);
             eligible = eligible & !(1 << j) | u32::from(live.speed[j] < c.owner.target) << j;
         }
-        let mut kept = 0;
-        self.targets.retain(|&i| {
-            let bit = 1 << in_field(i, at);
-            let keep = eligible & bit != 0;
-            if keep { kept |= bit; }
-            keep
-        });
-        let new = visible & eligible & !kept;
-        self.targets.extend(ones(new).map(|j| among_others(j, at)));
-        if let Some(front) = front {
-            if (kept | new) >> in_field(front, at) & 1 == 0 { self.targets.push(front); }
+        // With no eligible runner there is no retained order to preserve.
+        if eligible == 0 && front.is_none() {
+            self.targets.clear();
+            self.target_bits = Some(0);
+        } else {
+            let mut kept = 0;
+            self.targets.retain(|&i| {
+                let bit = 1 << in_field(i, at);
+                let keep = eligible & bit != 0;
+                if keep { kept |= bit; }
+                keep
+            });
+            let new = visible & eligible & !kept;
+            self.targets.extend(ones(new).map(|j| among_others(j, at)));
+            if let Some(front) = front {
+                if (kept | new) >> in_field(front, at) & 1 == 0 { self.targets.push(front); }
+            }
+            self.target_bits = Some(kept | new | front.map_or(0, |front| 1 << in_field(front, at)));
         }
-        self.target_bits = Some(kept | new | front.map_or(0, |front| 1 << in_field(front, at)));
         self.finish_update(c, dt, p);
         #[cfg(test)] {
             single.target_bits = self.target_bits;

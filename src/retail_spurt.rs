@@ -50,23 +50,38 @@ fn sort_candidates(candidates: &mut [Candidate]) {
     });
 }
 
+impl Input {
+    pub(crate) fn remaining(&self, parameters: SearchParameters) -> f32 {
+        ((self.distance - self.position) - parameters.buffer).max(0.)
+    }
+
+    pub(crate) fn base_hp(&self, remaining: f32, cost: f32) -> f32 {
+        (remaining / self.base_speed) * cost
+    }
+
+    pub(crate) fn full_hp(&self, remaining: f32, cost: f32) -> f32 {
+        // Only the maximum-speed time uses double precision.
+        ((remaining as f64 / self.max_speed as f64) * cost as f64) as f32
+    }
+}
+
 pub fn choose(
     input: Input,
     parameters: SearchParameters,
     consumption: impl Fn(f32) -> f32,
     rng: &mut impl RandomSource,
 ) -> Plan {
-    let remaining = ((input.distance - input.position) - parameters.buffer).max(0.);
+    let remaining = input.remaining(parameters);
     let base_cost = consumption(input.base_speed);
     let finish = |start, speed, result| Plan {
         start,
         speed,
         result,
     };
-    if input.hp < (remaining / input.base_speed) * base_cost {
+    if input.hp < input.base_hp(remaining, base_cost) {
         return finish(input.distance, input.max_speed, 4);
     }
-    if input.hp >= ((remaining as f64 / input.max_speed as f64) * consumption(input.max_speed) as f64) as f32 {
+    if input.hp >= input.full_hp(remaining, consumption(input.max_speed)) {
         return finish(input.position, input.max_speed, 1);
     }
     let latest = input.distance - parameters.latest_from_goal;
@@ -171,6 +186,11 @@ impl SpurtState {
             }
             self.pending = false;
         }
+        self.active_at(position)
+    }
+
+    #[inline]
+    pub(crate) fn active_at(&self, position: f32) -> bool {
         matches!(self.result, 1 | 2) && self.start > 0. && position >= self.start
     }
 }

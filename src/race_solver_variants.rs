@@ -68,6 +68,10 @@ impl RaceSolver {
 
     /// Follow the HP of the others, and note when one of these stats matters.
     pub(crate) fn follow_late_stats(&mut self, others: &[LateStats]) {
+        // Later stamina mechanics can also read raw stamina in the last third.
+        self.different_late_speed = self.experimental_later_stamina_mechanics || others.iter().any(|other|
+            other.speed != self.horse.speed || other.base_target_speed != self.base_target_speed[2]
+                || other.last_spurt_speed != self.last_spurt_speed);
         self.hp.follow(others.iter().map(|stats| stats.hp).collect());
         self.late_stats_read.set(false);
     }

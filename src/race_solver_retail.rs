@@ -752,6 +752,7 @@ impl RaceSolver {
         if self.retail.is_none() {
             return base + self.modifiers_current_speed.acc + self.modifiers_current_speed.err;
         }
+        if self.active_current_speed_skills.is_empty() { return (0. + base as f32) as f64; }
         let ordinary = self.pace_cancel_current_speed() as f32;
         let natural = retail_physics::apply_additive_modifiers(0.,
             self.active_current_speed_skills.iter()
@@ -792,6 +793,7 @@ impl RaceSolver {
         #[cfg(test)] assert_eq!(retail.lane_max, geometry.lane_max_at(position));
     }
 
+    #[inline(always)]
     pub(crate) fn retail_lane_context(&self) -> TargetContext {
         let retail = self.retail.as_ref().unwrap();
         TargetContext {
@@ -895,8 +897,14 @@ impl RaceSolver {
         }
         // Whole-field priority scheduling will call preparation and skill
         // processing separately. This entry point supports isolated stepping.
-        self.expire_skill_effects(field);
-        self.start_expired_skill_cooldowns();
+        // Every active effect and running detail owns a timer. Until the
+        // first allocation there is nothing to retire, even on an overtake.
+        if self.timers.values.is_empty() {
+            self.pending_overtakes = 0;
+        } else {
+            self.expire_skill_effects(field);
+        }
+        if !self.waiting_skill_cooldowns.is_empty() { self.start_expired_skill_cooldowns(); }
         self.activate_count_last_frame = 0;
         if activate {
             self.process_skill_priority(None, field);
@@ -997,7 +1005,17 @@ impl RaceSolver {
         if self.phase < 2 {
             return;
         }
-        self.late_stats_read.set(true);
+        if self.different_late_speed { self.late_stats_read.set(true); }
+        // The spurt plan is stable until a heal requests another calculation.
+        // Recheck the distance for a delayed start, without copying the plan.
+        let plan = &self.retail.as_ref().unwrap().spurt;
+        if plan.count != 0 && !plan.pending {
+            // A stat effect can have overwritten the solver's speed since
+            // the last tick. The already chosen plan still takes precedence.
+            self.last_spurt_speed = plan.speed as f64;
+            self.set_retail_spurt(plan.active_at(self.pos as f32));
+            return;
+        }
         let mut spurt = std::mem::take(&mut self.retail.as_mut().unwrap().spurt);
         let active = spurt.update(self.pos as f32, || {
             // Stats are sampled when the plan is recalculated. Computing this
@@ -1022,6 +1040,11 @@ impl RaceSolver {
         self.last_spurt_calc_count = spurt.count as i32;
         self.last_spurt_calc_result = spurt.result;
         self.retail.as_mut().unwrap().spurt = spurt;
+        self.set_retail_spurt(active);
+    }
+
+    #[inline]
+    fn set_retail_spurt(&mut self, active: bool) {
         if active && !self.is_last_spurt {
             self.actual_last_spurt_start_time = Some(self.accumulatetime.get());
             self.actual_last_spurt_start_distance = Some(self.pos);
@@ -1198,7 +1221,7 @@ impl RaceSolver {
             self.retail_target_modifiers.remove(1);
         }
         let (section_index, target_phase) = self.retail.as_mut().unwrap().sections.indices(self.pos as f32);
-        if target_phase == 2 { self.late_stats_read.set(true); }
+        if target_phase == 2 && self.different_late_speed { self.late_stats_read.set(true); }
         let base = if self.is_last_spurt {
             self.last_spurt_speed
         } else {

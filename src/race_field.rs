@@ -72,6 +72,11 @@ pub struct RaceField {
     retail_block: Option<crate::retail_lane::BlockParameters>,
     retail_tick: RefCell<retail_impl::TickBuffers>,
     has_priority_one: bool,
+    /// Only activation conditions observe the blocking, proximity and passing timers.
+    /// Directly constructed fields may have arbitrary conditions, so track by default.
+    pub(crate) track_lane_timers: bool,
+    /// No equipped skill, variant or built-in effect can fire in this field.
+    pub(crate) skip_skills: bool,
     rank_buffers: RefCell<RankBuffers>,
     pub solvers: Vec<RefCell<RaceSolver>>,
     pub n: usize,
@@ -151,6 +156,8 @@ impl RaceField {
             retail_block,
             retail_tick: RefCell::new(retail_impl::TickBuffers::default()),
             // Pending details can leave the field but never enter or change priority.
+            track_lane_timers: true,
+            skip_skills: false,
             has_priority_one: solvers.iter().any(|s| s.pending_skills.iter().any(|sk| sk.priority == 1)),
             rank_buffers: RefCell::new(RankBuffers::default()),
             solvers: solvers.into_iter().map(RefCell::new).collect(),
