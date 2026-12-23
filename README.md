@@ -4,6 +4,9 @@
 
 **Version 78**
 
+> This is a modified copy of [daftuyda/GlobalSim](https://github.com/daftuyda/GlobalSim),
+> changed since 23 December 2026. Measurements in these documents are of the original.
+
 GlobalSim is a fast, detailed race simulation engine written in Rust. It models
 runner attributes, course geometry, positioning, skill activation, stamina and
 the final sprint to produce reproducible races from seeded inputs.
