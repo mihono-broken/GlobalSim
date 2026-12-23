@@ -9,6 +9,7 @@
 //! fixed-width `<<`/`>>` already truncate to 32 bits the same way, so those
 //! masks simply disappear rather than needing an explicit equivalent.
 
+#[derive(Clone)]
 pub struct Rule30CARng {
     pub hi: u32,
     pub lo: u32,

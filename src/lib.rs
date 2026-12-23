@@ -20,6 +20,7 @@ mod seed_sampling;
 mod race_workers;
 mod ffi;
 pub use api::{PreparedRace, RacePreparer, Simulation};
+pub use variants::{run_variants, Variant};
 #[cfg(feature = "external-geometry")]
 mod geometry_registry;
 #[cfg(feature = "external-geometry")]
@@ -34,6 +35,7 @@ mod race_solver_builder;
 mod random_gen;
 mod retail_random;
 mod retail_rows;
+mod variants;
 mod rushing;
 mod retail_initialization;
 mod retail_physics;
@@ -630,6 +632,20 @@ struct RaceLog {
     /// Construction visits each horse separately, but the replay records the
     /// first startup pass across the field before any repeat-pass activation.
     startup_repeats: RefCell<BTreeSet<usize>>,
+    /// (ordinal, runner) of the activations of this tick.
+    started: RefCell<Vec<(usize, usize)>>,
+    /// Where each activation's runner was at the end of its tick, by ordinal.
+    positions: RefCell<Vec<f64>>,
+}
+
+impl RaceLog {
+    fn place_started(&self, field: &RaceField) {
+        for (ordinal, runner) in self.started.borrow_mut().drain(..) {
+            let mut positions = self.positions.borrow_mut();
+            if positions.len() <= ordinal { positions.resize(ordinal + 1, 0.0); }
+            positions[ordinal] = field.solvers[runner].borrow().pos;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -687,6 +703,7 @@ fn log_hooks(log: &Rc<RaceLog>, runner: usize, unique_ids: &Rc<BTreeSet<String>>
             ordinal
         };
         if s.retail_startup_repeat { on.startup_repeats.borrow_mut().insert(ordinal); }
+        on.started.borrow_mut().push((ordinal, runner));
     };
     let deactivate = move |s: &mut race_solver::RaceSolver, skill_id: &str, perspective: race_solver::Perspective| {
         if perspective == race_solver::Perspective::Other { return; }
@@ -881,6 +898,7 @@ impl Race {
     }
 
     let n = field.n;
+    log.place_started(&field);
     let solvers = || field.solvers.iter().map(|s| s.borrow());
     Ok(Race {
         log,
@@ -922,11 +940,12 @@ impl Race {
     }
 
     fn tick(&mut self) {
-        let Race { field, retail_runtime, dt, course, rushing_scores, positioning_scores, score_styles, finished,
+        let Race { field, log, retail_runtime, dt, course, rushing_scores, positioning_scores, score_styles, finished,
             finished_step, competition_events, duel_counts, spot_started, player_last_spurt_t, t, active, remaining,
             prev_pos, .. } = self;
         let (retail_runtime, dt, n) = (*retail_runtime, *dt, field.n);
         field.step_all(dt, active);
+        log.place_started(field);
         for &i in active.iter() {
             let s = field.solvers[i].borrow();
             rushing_scores[i].update(s.is_kakari, dt);
@@ -1030,8 +1049,10 @@ impl Race {
             skills.sort_by(|a, b| a.t.total_cmp(&b.t).then_with(|| repeat(a).cmp(&repeat(b)))
                 .then_with(|| a.ordinal.unwrap_or(usize::MAX).cmp(&b.ordinal.unwrap_or(usize::MAX))));
         }
+        let positions = self.log.positions.borrow();
         let skill_events = skills.into_iter().map(|event| SkillEvent { horse_index: event.runner,
-            skill_id: event.skill, t: event.t, duration: event.duration, is_unique: event.unique }).collect();
+            skill_id: event.skill, t: event.t, duration: event.duration, is_unique: event.unique,
+            position: event.ordinal.map(|ordinal| positions[ordinal]) }).collect();
         RaceOutcome { runners, skill_events }
     }
 
@@ -1242,6 +1263,8 @@ pub struct SkillEvent {
     pub t: f64,
     pub duration: f64,
     pub is_unique: bool,
+    /// Where the runner is in the replay frame of time `t`. None for rushing.
+    pub position: Option<f64>,
 }
 
 impl RaceOutcome {

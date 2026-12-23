@@ -147,12 +147,50 @@ impl PreparedRace {
 
     /// `run` as the worker's reply value. Without `capture_frames` the reply
     /// carries no replay frames or frame metadata; every other key is unchanged.
-    pub(crate) fn run_value(&mut self, seed: i64, capture_frames: bool) -> Result<Value, String> {
+    /// Run one independent seed for its results only.
+    pub fn outcome(&mut self, seed: i64) -> Result<RaceOutcome, String> {
+        let race = self.start(seed)?;
+        let mut outcome = self.finish(race);
+        self.restore_order(&mut outcome);
+        Ok(outcome)
+    }
+
+    /// Run the race to its end.
+    pub(crate) fn finish(&self, mut race: Race) -> RaceOutcome {
+        self.with_skills(|| {
+            while race.running() { race.tick(); }
+            race.outcome()
+        })
+    }
+
+    /// Activations of random skills look up this race's skill table.
+    pub(crate) fn with_skills<T>(&self, run: impl FnOnce() -> T) -> T {
+        race_solver_builder::with_skills(self.skills.clone(), run)
+    }
+
+    pub(crate) fn restore_order(&self, outcome: &mut RaceOutcome) {
+        if let Some(perm) = &self.gate_perm { outcome.restore_order(perm); }
+    }
+
+    /// The race before its first tick.
+    pub(crate) fn start(&mut self, seed: i64) -> Result<Race, String> {
         self.spec.seed = seed;
-        let initialization = self.initialization.as_ref().map(|plan| {
+        let initialization = self.initialize(seed)?;
+        race_solver_builder::with_skills(self.skills.clone(), || Race::new(&self.spec, conditions(),
+            initialization.as_ref(), self.retail_sections, self.retail_runtime, self.world_geometry.clone(),
+            self.startup_pass, &mut self.roster))
+    }
+
+    fn initialize(&self, seed: i64) -> Result<Option<retail_initialization::Initialization>, String> {
+        self.initialization.as_ref().map(|plan| {
             let seed = i32::try_from(seed).map_err(|_| "Retail seed must be a signed 32-bit integer".to_string())?;
             plan.initialize(seed)
-        }).transpose()?;
+        }).transpose()
+    }
+
+    pub(crate) fn run_value(&mut self, seed: i64, capture_frames: bool) -> Result<Value, String> {
+        self.spec.seed = seed;
+        let initialization = self.initialize(seed)?;
         let mut value = race_solver_builder::with_skills(self.skills.clone(), || run_race(
             &self.spec, conditions(), initialization.as_ref(), self.retail_sections, self.retail_runtime,
             self.world_geometry.clone(), self.startup_pass, self.retain_all_frames, capture_frames, None,

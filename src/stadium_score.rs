@@ -7,6 +7,7 @@ pub fn is_style_leader(styles: &[i32], owner: usize, rank: impl Fn(usize) -> usi
     })
 }
 
+#[derive(Clone)]
 pub struct PositioningScore {
     previous_phase: i32,
     pub phases: Vec<i32>,
@@ -27,6 +28,7 @@ impl PositioningScore {
 
 // Read-only HorseScoreCalculator.UpdateScoreTemptation (Global RVA 0x35ac6b0).
 // Observe after the runner's update, before replay frames are thinned.
+#[derive(Clone)]
 pub struct RushingScore {
     remaining: f32,
     pub count: u32,

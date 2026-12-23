@@ -14,6 +14,7 @@ use crate::retail_rows::{Four, Rows};
 use crate::retail_spurt::SpurtState;
 use crate::retail_states::{DownhillParameters, DownhillState, RushingParameters, RushingState, SlopeState};
 
+#[derive(Clone)]
 pub(crate) struct RetailRuntimeConfig {
     pub physics: Rc<Physics>,
     pub pace: pace::Parameters,
@@ -122,7 +123,7 @@ mod tests {
                 let id = (990000 + i).to_string();
                 PendingSkill {
                     anyskill_nodes: Vec::new(),
-                    stateful_check: false,
+                    stateful_check: false, stateful_prerequisite: false, enabled: true,
                     random_activation_order: None,
                     detail_index: 0,
                     priority: x.get_i64("priority").unwrap_or(0) as i32,
@@ -511,7 +512,7 @@ struct AccelerationKey {
     uphill: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AccelerationCache(Option<(Rc<Physics>, AccelerationKey, f32)>);
 
 impl AccelerationCache {
@@ -530,6 +531,7 @@ impl AccelerationCache {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RetailRuntimeState {
     pub skill_cooldowns: BTreeMap<String, Timer>,
     pub config: Rc<RetailRuntimeConfig>,

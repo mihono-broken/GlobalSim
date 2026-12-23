@@ -134,6 +134,7 @@ pub fn choose(
     finish(input.position.max(last.start), last.speed, 2)
 }
 
+#[derive(Clone)]
 pub struct SpurtState {
     pub pending: bool,
     pub count: usize,

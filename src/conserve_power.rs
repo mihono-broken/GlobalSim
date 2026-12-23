@@ -7,6 +7,7 @@
 //! Evidence: clock-origin prospective plan (seed 161803398) and tick-order-v2
 //! ledger. No autonomous parity claim; exact server float/timer code is unknown.
 
+#[derive(Clone)]
 pub(crate) struct ConservePowerState {
     pub(crate) gauge: f32,
     next_gain_at: Option<f64>,

@@ -37,6 +37,7 @@ pub struct HpTickCtx {
     pub is_runaway: bool,
 }
 
+#[derive(Clone)]
 pub struct GameHpState {
     distance: f64,
     base_speed: f64,
@@ -160,6 +161,7 @@ mod retail_tests {
     }
 }
 
+#[derive(Clone)]
 struct RetailHpConfig {
     parameters: Rc<RetailParameters>,
     random: Rc<RefCell<RetailRandom>>,
@@ -336,12 +338,18 @@ impl GameHpState {
     }
 }
 
+#[derive(Clone)]
 pub enum HpPolicy {
     Noop,
     Game(GameHpState),
 }
 
 impl HpPolicy {
+    /// Draw from another race's random numbers.
+    pub(crate) fn rebind(&mut self, random: &Rc<RefCell<RetailRandom>>) {
+        if let HpPolicy::Game(GameHpState { retail: Some(retail), .. }) = self { retail.random = random.clone(); }
+    }
+
     pub fn init(&mut self, horse: &HorseParameters) {
         if let HpPolicy::Game(g) = self {
             g.init(horse);

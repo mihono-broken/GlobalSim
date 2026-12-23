@@ -1108,7 +1108,7 @@ pub(crate) fn resolve_overlaps_with_order(positions: &[f32], lanes: &mut [f32], 
 /// The comparison sort by whole course widths. Its permutation of equal keys
 /// depends on the number of runners only, and nearly all runners are in the
 /// first width.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OverlapOrder {
     equal: Vec<usize>,
     sorted: Vec<usize>,

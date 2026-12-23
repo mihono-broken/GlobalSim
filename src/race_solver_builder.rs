@@ -1041,6 +1041,8 @@ impl RaceSolverBuilder {
             skills.push(crate::race_solver::PendingSkill {
                 anyskill_nodes: sd.anyskill_nodes,
                 stateful_check: sd.stateful_check,
+                stateful_prerequisite: sd.stateful_prerequisite,
+                enabled: normal_enabled,
                 random_activation_order: None,
                 detail_index: sd.detail_index,
                 priority: definition.map_or(0,|s|s.priority),

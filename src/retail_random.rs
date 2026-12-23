@@ -47,6 +47,11 @@ impl RetailRandom {
         Self {state,a:0,b:21,draw_count:0}
     }
 
+    pub(crate) fn start_state(&self, state: &mut crate::race_solver::StartState) {
+        for value in self.state { state.count(value as usize); }
+        for value in [self.a, self.b, self.draw_count] { state.count(value); }
+    }
+
     pub fn next_int(&mut self) -> i32 {
         self.a=if self.a<55 {self.a+1} else {1};
         self.b=if self.b<55 {self.b+1} else {1};

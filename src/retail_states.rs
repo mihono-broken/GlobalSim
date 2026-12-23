@@ -4,7 +4,7 @@ use crate::json::Value;
 use crate::retail_physics::bounded_stat;
 use crate::retail_random::RandomSource;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct SlopeState {
     next_event: usize,
     end: f32,
@@ -74,6 +74,7 @@ impl RushingParameters {
     }
 }
 
+#[derive(Clone)]
 pub struct RushingState {
     parameters: RushingParameters,
     style: usize,
@@ -215,7 +216,7 @@ impl DownhillParameters {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DownhillState {
     pub active: bool,
     pub remaining: f32,

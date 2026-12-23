@@ -19,19 +19,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use crate::horse_types::{strategy_matches, Strategy};
-use crate::race_solver::{RaceSolver, SkillEffect, SkillRarity};
+use crate::race_solver::{PendingSkill, Probe, RaceSolver, SkillEffect, SkillRarity, StartState};
 
 #[path = "race_field_retail.rs"]
 mod retail_impl;
 
+#[derive(Clone)]
 struct ExternalEffect {
     source: usize, target: usize, skill_id: String, rarity: SkillRarity,
     effect: SkillEffect, duration: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RankBuffers {
     positions: Vec<f64>,
     indices: Vec<usize>,
@@ -65,6 +67,7 @@ pub(crate) fn is_skill_demerit(kind: i32, value: f64) -> bool {
 
 fn base_style(s: Strategy) -> usize { if s == Strategy::Oonige { 1 } else { s as usize } }
 
+#[derive(Clone)]
 pub struct RaceField {
     retail_block: Option<crate::retail_lane::BlockParameters>,
     retail_tick: RefCell<retail_impl::TickBuffers>,
@@ -110,6 +113,11 @@ pub struct RaceField {
     pm_forward_preview: Cell<Option<usize>>,
     // Reused storage for the per-tick pacemaker candidate list.
     pacemaker_active: RefCell<Vec<usize>>,
+    /// Skills that the player's runner does not have, to see when they would
+    /// activate. See `variants.rs`.
+    probes: RefCell<Vec<Probe>>,
+    /// The races whose probes would have.
+    activated: RefCell<Vec<usize>>,
 }
 
 impl RaceField {
@@ -172,9 +180,68 @@ impl RaceField {
             #[cfg(feature = "experimental-pacemaker-staging")]
             pm_forward_preview: Cell::new(None),
             pacemaker_active: RefCell::new(Vec::new()),
+            probes: RefCell::new(Vec::new()),
+            activated: RefCell::new(Vec::new()),
         };
         field.update();
         field
+    }
+
+    pub(crate) fn watch(&mut self, probes: Vec<Probe>) {
+        self.has_priority_one |= probes.iter().any(|probe| probe.skill.priority == 1);
+        self.probes = RefCell::new(probes);
+    }
+
+    pub(crate) fn watched(&self, race: usize) -> Vec<PendingSkill> {
+        self.probes.borrow().iter().filter(|probe| probe.race == race).map(|probe| probe.skill.clone()).collect()
+    }
+
+    pub(crate) fn stop_watching(&self, race: usize) {
+        self.probes.borrow_mut().retain(|probe| probe.race != race);
+    }
+
+    pub(crate) fn take_activated(&self) -> Vec<usize> { std::mem::take(&mut *self.activated.borrow_mut()) }
+
+    /// After a change to the pending skills.
+    pub(crate) fn renew_priorities(&mut self) {
+        self.has_priority_one = self.solvers.iter().any(|s| s.borrow().pending_skills.iter().any(|sk| sk.priority == 1));
+    }
+
+    /// Note the probes that would activate in the player's turn. `first` is
+    /// before the runner's own skills. Afterwards, some of those may have come first.
+    fn probe(&self, runner: &RaceSolver, priority: i32, first: bool) {
+        let mut activated = self.activated.borrow_mut();
+        for probe in self.probes.borrow_mut().iter_mut().filter(|probe| probe.skill.priority == priority) {
+            if first { runner.latch_prerequisite(&mut probe.skill, self); }
+            if runner.would_activate(&probe.skill, self, !first) && !activated.contains(&probe.race) {
+                activated.push(probe.race);
+            }
+        }
+    }
+
+    /// Give the copy of a field its own random numbers.
+    pub(crate) fn rebind(&self) {
+        let config = {
+            let solver = self.solvers[0].borrow();
+            let mut config = (*solver.retail.as_ref().unwrap().config).clone();
+            let random = config.random.borrow().clone();
+            config.random = Rc::new(RefCell::new(random));
+            Rc::new(config)
+        };
+        for solver in &self.solvers { solver.borrow_mut().rebind(&config); }
+    }
+
+    pub(crate) fn start_state(&self, state: &mut StartState, spent: &[String]) {
+        for (i, solver) in self.solvers.iter().enumerate() {
+            solver.borrow().start_state(state, if i == self.player_horse_index { spent } else { &[] });
+        }
+        for &(i, kind) in self.advantage_activations.borrow().iter() {
+            state.count(i);
+            state.count(kind as usize);
+        }
+        if let Some(solver) = self.solvers.first() {
+            if let Some(retail) = &solver.borrow().retail { retail.config.random.borrow().start_state(state); }
+        }
     }
 
     /// Captured CompeteTop records put Runaways before ordinary Front Runners,

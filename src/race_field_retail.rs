@@ -32,7 +32,7 @@ fn blocking_sample(owner: usize, rows: &[(f32, f32, bool)], p: retail_lane::Bloc
 
 /// Reverse passing membership for the current ordered movement pass. A row
 /// changes only after its owner moves, or after a peer-mutating callback.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PassingSnapshot {
     outgoing: Vec<u128>,
     incoming: Vec<u128>,
@@ -133,7 +133,7 @@ mod tests {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct TickBuffers {
     /// Before anyone moves and before skills, and with the moves so far.
     before: Rows,
@@ -228,9 +228,17 @@ impl RaceField {
                 .borrow_mut()
                 .prepare_retail_tick(dt, Some(self), false);
         }
+        let probing = !self.probes.borrow().is_empty();
         for priority in (0..=i32::from(self.has_priority_one)).rev() {
             for &i in indices {
                 let mut s = self.solvers[i].borrow_mut();
+                if probing && i == self.player_horse_index {
+                    let before = s.activations();
+                    self.probe(&s, priority, true);
+                    if !s.skip_skill_priority(priority) { s.process_skill_priority(Some(priority), Some(self)); }
+                    if s.activations() != before { self.probe(&s, priority, false); }
+                    continue;
+                }
                 if !s.skip_skill_priority(priority) { s.process_skill_priority(Some(priority), Some(self)); }
             }
         }

@@ -27,6 +27,9 @@ use crate::random_gen::Rule30CARng;
 use crate::region::Region;
 #[path = "race_solver_retail.rs"]
 mod retail_impl;
+#[path = "race_solver_variants.rs"]
+mod variants;
+pub(crate) use variants::{Probe, StartState};
 pub(crate) use retail_impl::{RetailRuntimeConfig, RetailRuntimeState};
 
 // Extracted Global RaceParamDefine: LaneGap and solver.lane both use
@@ -401,6 +404,7 @@ impl SkillEffect {
     }
 }
 
+#[derive(Clone)]
 pub struct PendingSkill {
     pub random_activation_order: Option<usize>,
     pub detail_index: usize,
@@ -424,11 +428,16 @@ pub struct PendingSkill {
     /// The main condition keeps state between checks, so retail visits must
     /// evaluate it even while the cooldown already prevents activation.
     pub stateful_check: bool,
+    /// The prerequisite does, so another race cannot share it.
+    pub stateful_prerequisite: bool,
+    /// Whether the skill passed its Wit check.
+    pub enabled: bool,
     /// Cooldown-map lookup for `cooldown_key`, valid while the solver's
     /// cooldown generation is unchanged. Timer values are still read live.
     pub(crate) cooldown_cache: CooldownCache,
 }
 
+#[derive(Clone)]
 pub(crate) struct CooldownCache {
     generation: Cell<u64>,
     /// Readiness is monotonic within a generation: cooldown timers and the
@@ -445,6 +454,7 @@ impl Default for CooldownCache {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum CooldownState {
     Blocked,
     Timer(Timer),
@@ -461,6 +471,7 @@ struct RandomSkillReservation {
     detail_index: usize,
 }
 
+#[derive(Clone)]
 struct RunningSkill {
     detail_index: usize,
     skill_id: String,
@@ -475,6 +486,7 @@ struct RunningSkill {
     unapplied: usize,
 }
 
+#[derive(Clone)]
 struct ActiveSkill {
     /// v16: deterministic receiver token (was the timer's heap address).
     token: u64,
@@ -488,7 +500,7 @@ struct ActiveSkill {
 
 pub type SkillHook = Box<dyn FnMut(&mut RaceSolver, &str, Perspective)>;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SkillScanIndex {
     pending_len: usize,
     prerequisites: Vec<usize>,
@@ -500,7 +512,7 @@ struct SkillScanIndex {
     interval_end: f64,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SkillSchedule {
     visits: Vec<SkillVisit>,
     /// The ordinary scan resumes here if a detail needs observation or removal.
@@ -536,6 +548,14 @@ fn noop_hook() -> SkillHook {
     Box::new(|_s, _id, _p| {})
 }
 
+/// A copy of a runner starts without the original's hook, which may write to
+/// that race's records.
+struct Hook(SkillHook);
+
+impl Clone for Hook {
+    fn clone(&self) -> Self { Hook(noop_hook()) }
+}
+
 #[derive(Default, Clone)]
 pub struct RaceContext {
     pub team_id: i64,
@@ -548,6 +568,7 @@ pub struct RaceContext {
 /// Fields that every tick reads come first, in the declared order: the state of a
 /// whole field is larger than the L1 cache.
 #[repr(C)]
+#[derive(Clone)]
 pub struct RaceSolver {
     pub pos: f64,
     pub lane: f64,
@@ -708,8 +729,8 @@ pub struct RaceSolver {
     // Activations past the halfway mark of the course -- the DISTANCE half,
     // not a phase; see activation_conditions' activate_count_later_half.
     pub activate_count_later_half: i32,
-    on_skill_activate: SkillHook,
-    on_skill_deactivate: SkillHook,
+    on_skill_activate: Hook,
+    on_skill_deactivate: Hook,
     section_length: f64,
     pos_keep_min_threshold: f64,
     pos_keep_max_threshold: f64,
@@ -930,8 +951,8 @@ impl RaceSolver {
             unapplied_running_skills: 0,
             retiring_additional_skills: false,
 
-            on_skill_activate: on_skill_activate.unwrap_or_else(noop_hook),
-            on_skill_deactivate: on_skill_deactivate.unwrap_or_else(noop_hook),
+            on_skill_activate: Hook(on_skill_activate.unwrap_or_else(noop_hook)),
+            on_skill_deactivate: Hook(on_skill_deactivate.unwrap_or_else(noop_hook)),
 
             section_length: distance / 24.0,
             is_pace_down: false,
@@ -1150,15 +1171,15 @@ impl RaceSolver {
     // difference (the hook itself never re-enters the solver it was called
     // from, so it never observes the temporary swap).
     fn call_activate_hook(&mut self, skill_id: &str, perspective: Perspective) {
-        let mut hook = std::mem::replace(&mut self.on_skill_activate, noop_hook());
+        let mut hook = std::mem::replace(&mut self.on_skill_activate.0, noop_hook());
         hook(self, skill_id, perspective);
-        self.on_skill_activate = hook;
+        self.on_skill_activate.0 = hook;
     }
 
     fn call_deactivate_hook(&mut self, skill_id: &str, perspective: Perspective) {
-        let mut hook = std::mem::replace(&mut self.on_skill_deactivate, noop_hook());
+        let mut hook = std::mem::replace(&mut self.on_skill_deactivate.0, noop_hook());
         hook(self, skill_id, perspective);
-        self.on_skill_deactivate = hook;
+        self.on_skill_deactivate.0 = hook;
     }
 
     // -- setup helpers --------------------------------------------------
@@ -3411,11 +3432,11 @@ impl RaceSolver {
     /// rather than through the builder, so the orchestration layer needs
     /// to reach them post-construction too.
     pub fn set_on_skill_activate(&mut self, hook: SkillHook) {
-        self.on_skill_activate = hook;
+        self.on_skill_activate.0 = hook;
     }
 
     pub fn set_on_skill_deactivate(&mut self, hook: SkillHook) {
-        self.on_skill_deactivate = hook;
+        self.on_skill_deactivate.0 = hook;
     }
 
     pub fn cleanup(&mut self) {
@@ -3567,7 +3588,7 @@ mod movement_tests {
             prerequisite: Some(std::rc::Rc::new(|s, _| s.phase == 0)), prerequisite_satisfied: false,
             cooldown: 1.0, cooldown_key: "999903".into(),
             windows: vec![Region::new(0.0, 2400.0)], effects: vec![], anyskill_nodes: nodes,
-            stateful_check: true, cooldown_cache: Default::default(),
+            stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
         });
         s.skill_cooldowns.insert("999903".into(), f64::INFINITY);
         s.cooldown_generation += 1;
@@ -3621,7 +3642,7 @@ mod movement_tests {
                     })),
                     prerequisite_satisfied: false, cooldown: 0.0, cooldown_key: id,
                     windows: vec![Region::new(0.0, 2400.0)], effects: vec![], anyskill_nodes: vec![100 + i],
-                    stateful_check: true, cooldown_cache: Default::default(),
+                    stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
                 });
             }
             s.activate_count[0] = 1;
@@ -3754,7 +3775,7 @@ mod movement_tests {
                         as crate::activation_conditions::DynCond),
                     prerequisite_satisfied: false, cooldown: if i == 4 { 0.01 } else { 0. },
                     cooldown_key: id, effects: vec![], anyskill_nodes: vec![],
-                    stateful_check: true, cooldown_cache: Default::default(),
+                    stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
                 });
             }
             (s, trace)
@@ -3805,7 +3826,7 @@ mod movement_tests {
                     prerequisite: None, prerequisite_satisfied: false,
                     cooldown: 0., cooldown_key: id, effects: vec![],
                     anyskill_nodes: if matches!(i, 1 | 3) { vec![i] } else { vec![] },
-                    stateful_check: true, cooldown_cache: Default::default(),
+                    stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
                 });
             }
             s.activate_count[0] = 2;
