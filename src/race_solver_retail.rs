@@ -10,6 +10,7 @@ use crate::retail_lane::{
 use crate::retail_physics::{self, Acceleration, Parameters as Physics, TargetSpeed};
 use crate::retail_position_keep as pace;
 use crate::retail_random::RetailRandom;
+use crate::retail_rows::{Four, Rows};
 use crate::retail_spurt::SpurtState;
 use crate::retail_states::{DownhillParameters, DownhillState, RushingParameters, RushingState, SlopeState};
 
@@ -571,36 +572,42 @@ pub(crate) struct RetailRuntimeState {
 }
 
 impl RaceSolver {
-    /// `any_straight` is whether any row is on the final straight.
-    pub(crate) fn collect_retail_duel_proximity(&mut self, rows: &[(f32, f32, bool)], any_straight: bool, dt: f32) {
+    /// Note this runner's position, lane and whether it is on the final
+    /// straight. With no runner there, no pair can duel.
+    #[inline]
+    pub(crate) fn begin_retail_duel_tick(&mut self, (position, _, straight): (f32, f32, bool), any_straight: bool) {
         let r = self.retail.as_mut().unwrap();
         r.duel_preupdate_speed = r.observed_speed;
-        let index = self.field_index.unwrap();
-        let (position, lane, straight) = rows[index];
-        let r = self.retail.as_mut().unwrap();
         let crossing = std::mem::take(&mut r.duel_goal_crossing_snapshot);
         r.duel_preupdate_finished = position >= self.course.distance as f32 && !crossing;
         r.duel_preupdate_final_straight = straight || crossing;
-        // With no runner on the final straight, every pair below is removed.
-        if !straight && !any_straight {
-            self.duel_proximity.retain(|&j, _| j >= rows.len());
-            return;
-        }
+        if !any_straight { self.duel_proximity.clear(); }
+    }
+
+    /// The runners within duelling distance, of which one of the pair is on the final straight.
+    pub(crate) fn retail_duel_partners(&self, rows: &Rows, straight: u32, index: usize) -> u32 {
         let config = &self.retail.as_ref().unwrap().config;
-        // Keep surviving entries in place; each timer depends only on its own
-        // preceding value and this immutable pre-movement snapshot.
-        for (j, &(other_pos, other_lane, other_straight)) in rows.iter().enumerate() {
-            if j != index
-                && (other_pos - position).abs() <= config.duel_distance
-                && (other_lane - lane).abs() <= config.duel_lane
-                && (straight || other_straight) {
-                self.duel_proximity.entry(j)
-                    .and_modify(|v| *v = (*v as f32 + dt) as f64)
-                    .or_insert(0.);
-            } else {
-                self.duel_proximity.remove(&j);
-            }
-        }
+        let (position, lane) = (Four::splat(rows.position[index]), Four::splat(rows.lane[index]));
+        let (distance, side) = (Four::splat(config.duel_distance), Four::splat(config.duel_lane));
+        let near = rows.find(|k| Four::load(&rows.position, k).sub(position).abs().le(distance)
+            .and(Four::load(&rows.lane, k).sub(lane).abs().le(side)));
+        let allowed = if straight >> index & 1 == 1 { u32::MAX } else { straight };
+        near & allowed & !(1 << index)
+    }
+
+    pub(crate) fn near_in_final_straight<'a>(&self, rows: &'a [(f32, f32, bool)], index: usize)
+        -> impl Iterator<Item = usize> + 'a {
+        let config = &self.retail.as_ref().unwrap().config;
+        let (distance, side) = (config.duel_distance, config.duel_lane);
+        let (position, lane, straight) = rows[index];
+        rows.iter().enumerate().filter(move |&(j, row)| j != index && (row.0 - position).abs() <= distance
+            && (row.1 - lane).abs() <= side && (straight || row.2)).map(|(j, _)| j)
+    }
+
+    /// Advance the timers of the pairs in `near`, in ascending order, and drop
+    /// all others among the field's `n` runners.
+    pub(crate) fn collect_retail_duel_proximity(&mut self, near: impl Iterator<Item = usize>, n: usize, dt: f32) {
+        self.duel_proximity.advance(near, n, dt);
     }
 
     /// Called once after gate effects and shared section/rushing initialization,
@@ -965,12 +972,11 @@ impl RaceSolver {
     }
 
     pub(super) fn step_forward_retail(&mut self, dt: f32, field: Option<&RaceField>) -> f64 {
-        self.step_forward_retail_with_roster(dt, field, None, None)
+        self.step_forward_retail_with_roster(dt, field, None)
     }
 
     pub(crate) fn step_forward_retail_with_roster(
-        &mut self, dt: f32, field: Option<&RaceField>, roster: Option<retail_lane::Peers<'_>>,
-        sorted: Option<(&[usize], &[usize])>,
+        &mut self, dt: f32, field: Option<&RaceField>, roster: Option<retail_lane::Roster<'_>>,
     ) -> f64 {
         self.retail.as_mut().unwrap().live_roster_dirty = false;
         let mut roster = roster;
@@ -1045,25 +1051,30 @@ impl RaceSolver {
                 let bits = |h: &retail_lane::Horse| [h.point.position.to_bits(),
                     h.point.lane.to_bits(), h.speed.to_bits(), h.target.to_bits()];
                 let cached = &self.retail.as_ref().unwrap().lane.cached;
-                let observed = peers.observed.unwrap();
-                assert_eq!(observed.len(), cached.len());
-                assert!(observed.iter().zip(cached).all(|(a, b)| bits(a) == bits(b)));
-                assert_eq!(peers.live.len(), sampled.len());
-                for (cached, live) in peers.live.iter().zip(&sampled) {
+                let (live, observed) = match peers {
+                    retail_lane::Roster::Rows(rows) => (rows.others(rows.live), rows.others(rows.observed)),
+                    retail_lane::Roster::Peers(peers) => (peers.live.to_vec(), peers.observed.unwrap().to_vec()),
+                };
+                if !cached.is_empty() {
+                    assert_eq!(observed.len(), cached.len());
+                    assert!(observed.iter().zip(cached).all(|(a, b)| bits(a) == bits(b)));
+                }
+                assert_eq!(live.len(), sampled.len());
+                for (cached, live) in live.iter().zip(&sampled) {
                     assert_eq!(bits(cached), bits(live), "Stale movement roster for {owner}");
                 }
             }
             peers
         } else {
             fallback = self.retail_other_horses(field);
-            retail_lane::Peers { live: &fallback, observed: None }
+            retail_lane::Roster::Peers(retail_lane::Peers { live: &fallback, observed: None })
         };
         let context = self.retail_lane_context();
-        self.retail
-            .as_mut()
-            .unwrap()
-            .lane
-            .update_from_peers(&context, others, dt, config.lane);
+        let targets = &mut self.retail.as_mut().unwrap().lane;
+        match others {
+            retail_lane::Roster::Rows(rows) => targets.update_from_rows(&context, rows, dt, config.lane),
+            retail_lane::Roster::Peers(peers) => targets.update_from_peers(&context, peers, dt, config.lane),
+        }
         let transition = if finished { 0 } else { self.retail.as_mut().unwrap().rushing.step(
             self.pos as f32,
             dt,
@@ -1094,9 +1105,12 @@ impl RaceSolver {
             // Rushing callbacks may mutate solver state. Otherwise neither
             // rushing nor conserve accumulation changes any context field.
             let context = if transition == 0 { context } else { self.retail_lane_context() };
-            self.lane_target = self.retail.as_mut().unwrap().lane.target_sorted(
-                &context, others, config.lane, &mut *config.random.borrow_mut(), sorted,
-            ) as f64;
+            let targets = &mut self.retail.as_mut().unwrap().lane;
+            let random = &mut *config.random.borrow_mut();
+            self.lane_target = match others {
+                retail_lane::Roster::Rows(rows) => targets.target_from_rows(&context, rows, config.lane, random),
+                retail_lane::Roster::Peers(peers) => targets.target_from_peers(&context, peers, config.lane, random),
+            } as f64;
         }
         let was_spurting = self.is_last_spurt;
         self.update_retail_spurt();

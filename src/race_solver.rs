@@ -240,6 +240,40 @@ impl CompensatedAccumulator {
     }
 }
 
+/// How long each other runner has been within duelling distance, by index.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DuelProximity {
+    pairs: Vec<(usize, f64)>,
+    previous: Vec<(usize, f64)>,
+}
+
+impl DuelProximity {
+    fn is_empty(&self) -> bool { self.pairs.is_empty() }
+    pub(crate) fn clear(&mut self) { self.pairs.clear(); }
+    fn get(&self, j: usize) -> Option<f64> { self.pairs.iter().find(|pair| pair.0 == j).map(|pair| pair.1) }
+    fn time(&self, j: usize) -> f64 { self.get(j).expect("runner in proximity") }
+
+    fn insert(&mut self, j: usize, time: f64) {
+        match self.pairs.binary_search_by_key(&j, |pair| pair.0) {
+            Ok(at) => self.pairs[at].1 = time,
+            Err(at) => self.pairs.insert(at, (j, time)),
+        }
+    }
+
+    /// Each timer depends only on its own preceding value.
+    pub(crate) fn advance(&mut self, near: impl Iterator<Item = usize>, n: usize, dt: f32) {
+        std::mem::swap(&mut self.pairs, &mut self.previous);
+        self.pairs.clear();
+        let mut previous = self.previous.iter().peekable();
+        for j in near {
+            while previous.next_if(|pair| pair.0 < j).is_some() {}
+            let time = previous.next_if(|pair| pair.0 == j).map_or(0., |pair| (pair.1 as f32 + dt) as f64);
+            self.pairs.push((j, time));
+        }
+        self.pairs.extend(self.previous.iter().filter(|pair| pair.0 >= n));
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Perspective {
     Self_ = 1,
@@ -589,7 +623,7 @@ pub struct RaceSolver {
     spot_struggle_entry_closed: bool,
     duel_active: bool,
     duel_continuous_timer: f64,
-    duel_proximity: BTreeMap<usize, f64>,
+    duel_proximity: DuelProximity,
     duel_target_index: Option<usize>,
     pub compete_fight_count: i32,
     pub activate_count: [i32; 3],
@@ -968,7 +1002,7 @@ impl RaceSolver {
             secure_lead_modifier: 0.0,
             stamina_keep_active: false,
             duel_continuous_timer: 0.0,
-            duel_proximity: BTreeMap::new(),
+            duel_proximity: DuelProximity::default(),
             duel_target_index: None,
             duel_active: false,
             duel_group: None,
@@ -3210,7 +3244,7 @@ impl RaceSolver {
         let top_half = field.order_of(i) <= ((field.n + 1) / 2).max(1);
         let (pos, lane) = (self.pos, self.lane);
         let retail_cache = self.retail.is_some();
-        let mut proximity = if retail_cache { std::mem::take(&mut self.duel_proximity) } else { BTreeMap::new() };
+        let mut proximity = if retail_cache { std::mem::take(&mut self.duel_proximity) } else { DuelProximity::default() };
         let mut nearby = None;
         let mut eligible = None;
         let mut ready: Option<usize> = None;
@@ -3227,12 +3261,12 @@ impl RaceSolver {
             // Retail runners can invite a finished partner while their own
             // entry window is open. Proximity, speed, HP and duel history still
             // apply; finishing alone does not disqualify the selected partner.
-            for (&j, &time) in &proximity {
+            for &(j, time) in &proximity.pairs {
                 if j == i || j >= field.n { continue; }
                 nearby.get_or_insert(j);
                 if qualifies(&field.solvers[j].borrow(), j) {
                     eligible.get_or_insert(j);
-                    if time >= 2.0 && ready.map_or(true, |best| time > proximity[&best]) {
+                    if time >= 2.0 && ready.map_or(true, |best| time > proximity.time(best)) {
                         ready = Some(j);
                     }
                 }
@@ -3247,22 +3281,22 @@ impl RaceSolver {
                 let dist_gap = other.pos - pos;
                 let lane_gap = other.lane - lane;
                 if dist_gap.abs() <= 3.0 && lane_gap.abs() <= DUEL_LANE_GAP {
-                    proximity.insert(j, (self.duel_proximity.get(&j).copied().unwrap_or(0.0) + dt).min(2.0));
+                    proximity.insert(j, (self.duel_proximity.get(j).unwrap_or(0.0) + dt).min(2.0));
                     nearby.get_or_insert(j);
                     if qualifies(&other, j) {
                         eligible.get_or_insert(j);
-                        if proximity[&j] >= 2.0
-                            && ready.map_or(true, |best| proximity[&j] > proximity[&best]) {
+                        if proximity.time(j) >= 2.0
+                            && ready.map_or(true, |best| proximity.time(j) > proximity.time(best)) {
                             ready = Some(j);
                         }
                     }
                 }
             }
         }
-        if retail_cache { nearby = proximity.keys().copied().find(|&j| j < field.n); }
+        if retail_cache { nearby = proximity.pairs.iter().map(|pair| pair.0).find(|&j| j < field.n); }
         // Preserve ascending-index ties and longest-standing ready selection.
         self.duel_target_index = ready.or(eligible).or(nearby);
-        self.duel_continuous_timer = self.duel_target_index.map_or(0.0, |j| proximity[&j]);
+        self.duel_continuous_timer = self.duel_target_index.map_or(0.0, |j| proximity.time(j));
         self.duel_proximity = proximity;
         if ready.is_none() {
             return;
@@ -4228,8 +4262,11 @@ mod movement_tests {
             let field = RaceField::new(solvers);
             if retail {
                 let snapshot = [(2399.0, 0.0, true), (2401.0, 0.1, false)];
-                for cell in &field.solvers {
-                    cell.borrow_mut().collect_retail_duel_proximity(&snapshot, snapshot.iter().any(|row| row.2), 0.0666);
+                for (i, cell) in field.solvers.iter().enumerate() {
+                    let mut s = cell.borrow_mut();
+                    s.begin_retail_duel_tick(snapshot[i], true);
+                    let near: Vec<_> = s.near_in_final_straight(&snapshot, i).collect();
+                    s.collect_retail_duel_proximity(near.into_iter(), snapshot.len(), 0.0666);
                 }
                 field.solvers[0].borrow_mut().duel_proximity.insert(1, 2.0);
             }

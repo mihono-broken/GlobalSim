@@ -33,6 +33,7 @@ mod lane_selection;
 mod race_solver_builder;
 mod random_gen;
 mod retail_random;
+mod retail_rows;
 mod rushing;
 mod retail_initialization;
 mod retail_physics;
