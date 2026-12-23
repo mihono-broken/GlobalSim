@@ -77,6 +77,10 @@ pub struct RaceField {
     pub(crate) track_lane_timers: bool,
     /// No equipped skill, variant or built-in effect can fire in this field.
     pub(crate) skip_skills: bool,
+    /// Runners whose skills read those timers, as bits.
+    pub(crate) lane_timer_readers: u32,
+    /// Skill passes so far in a race in lockstep.
+    skill_ticks: Cell<u32>,
     rank_buffers: RefCell<RankBuffers>,
     pub solvers: Vec<RefCell<RaceSolver>>,
     pub n: usize,
@@ -158,6 +162,8 @@ impl RaceField {
             // Pending details can leave the field but never enter or change priority.
             track_lane_timers: true,
             skip_skills: false,
+            lane_timer_readers: u32::MAX,
+            skill_ticks: Cell::new(0),
             has_priority_one: solvers.iter().any(|s| s.pending_skills.iter().any(|sk| sk.priority == 1)),
             rank_buffers: RefCell::new(RankBuffers::default()),
             solvers: solvers.into_iter().map(RefCell::new).collect(),
@@ -290,7 +296,7 @@ impl RaceField {
         for (cell, &rank) in self.solvers.iter().zip(ranks) {
             let s = cell.borrow();
             all_started &= crate::activation_conditions::track_order_bands(
-                &s, rank, &self.order_band_thresholds);
+                &s, s.accumulatetime.get(), rank, &self.order_band_thresholds);
         }
         all_started
     }
@@ -608,6 +614,8 @@ impl RaceField {
     pub(crate) fn lockstep_state(&self) -> Option<(Vec<usize>, (usize, usize), usize, bool)> {
         Some((self.order.borrow().clone(), self.section_pacemaker.get()?, self.pm_count.get(), self.pm_handed.get()))
     }
+
+    pub(crate) fn skill_tick(&self) -> u32 { self.skill_ticks.get() }
 
     pub fn order_of(&self, i: usize) -> usize {
         self.rank_of.borrow()[i]

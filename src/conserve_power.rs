@@ -95,6 +95,11 @@ impl ConservePowerState {
         ])
     }
 
+    /// A ledger that `lockstep.rs` has kept until the last spurt.
+    pub(crate) fn settled(gauge: f32, power: f64) -> Self {
+        Self { gauge, initial_power: Some(power), ..Self::default() }
+    }
+
     pub(crate) fn supported(&self) -> bool {
         self.initial_power.is_some() && !self.unsupported
     }

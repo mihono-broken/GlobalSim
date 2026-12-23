@@ -123,7 +123,7 @@ mod tests {
                 let id = (990000 + i).to_string();
                 PendingSkill {
                     anyskill_nodes: Vec::new(),
-                    stateful_check: false, stateful_prerequisite: false, enabled: true,
+                    gate: None, prerequisite_gate: None, prerequisite_regions: Vec::new(), stateful_check: false, stateful_prerequisite: false, enabled: true,
                     random_activation_order: None,
                     detail_index: 0,
                     priority: x.get_i64("priority").unwrap_or(0) as i32,
@@ -1481,8 +1481,7 @@ impl RaceSolver {
         self.retail.as_ref().map(|retail| retail.config.clone())
     }
 
-    /// None if this runner has skills, but for the built-in release of conserved
-    /// power, or if something has happened that `lockstep.rs` does not expect.
+    /// None if something has happened that `lockstep.rs` does not expect.
     pub(crate) fn lockstep_runner(&self) -> Option<LockstepRunner> {
         let retail = self.retail.as_ref()?;
         let HpPolicy::Game(hp) = &self.hp else { return None };
@@ -1492,21 +1491,15 @@ impl RaceSolver {
         let fresh = self.start_dash && !self.is_kakari && self.phase == 0 && !self.different_late_speed
             && !retail.course_events_ready && retail.pace.mode.is_none() && retail.lane.targets.is_empty()
             && retail.lane.cooldown == 0. && retail.lane.extra_outward.is_none() && !retail.finished
-            && retail.pending_hp == 0. && self.modifiers_one_frame_accel == 0. && self.lane_change_speed == 0.
+            && self.lane_change_speed == 0. && self.move_lane_continue_time == 0.
             && !self.spot_struggle_started && self.compete_fight_count == 0
-            && retail.observed_speed == self.current_speed as f32
-            && self.active_target_speed_skills.is_empty() && self.active_current_speed_skills.is_empty()
-            && self.active_accel_skills.is_empty() && self.active_lane_speed_skills.is_empty()
-            && self.active_aux_skills.is_empty();
+            && retail.observed_speed == self.current_speed as f32;
         if !fresh || !same_guts || self.experimental_later_stamina_mechanics { return None; }
-        let release = match &self.pending_skills[..] {
-            [] => None,
-            [skill] if skill.skill_id == "asitame" => (self.horse.raw_power > 1200.).then(|| {
+        let release = self.pending_skills.iter().find(|skill| skill.skill_id == "asitame")
+            .filter(|_| self.horse.raw_power > 1200.).map(|skill| {
                 (crate::race_solver_builder::asitame_release_modifier(self.horse.raw_power, self.horse.strategy,
                     self.course.distance_type), skill.trigger.start)
-            }),
-            _ => return None,
-        };
+            });
         let sections: Vec<f32> = self.section_modifier.iter().map(|&modifier| modifier as f32).collect();
         Some(LockstepRunner {
             style: self.horse.strategy as usize,
@@ -1556,5 +1549,204 @@ impl RaceSolver {
             uphill: self.slope_per > 0.,
             start_dash: self.start_dash,
         }
+    }
+}
+
+/// What a runner's skills read of its movement. See `lockstep.rs`.
+pub(crate) struct SkillView<'a> {
+    pub speed: f32,
+    pub observed_speed: f32,
+    pub hp: f32,
+    pub phase: i32,
+    /// With the last two of the four phases told apart.
+    pub retail_phase: Option<usize>,
+    pub spurting: bool,
+    pub spurt: &'a SpurtState,
+    pub fights: i32,
+    pub struggling: bool,
+    pub lane_time: f32,
+    pub lane_direction: i32,
+    /// Bits of field indices, if they have changed.
+    pub targets: Option<u32>,
+}
+
+/// What active skills change about a runner's movement, each list in the
+/// order of addition.
+#[derive(Default)]
+pub(crate) struct SkillEffects {
+    pub target: Vec<f32>,
+    pub accel: Vec<f32>,
+    pub release: f32,
+    /// Added to the target speed that others compare with.
+    pub shown: Vec<f32>,
+    pub current: f32,
+    pub lateral: Vec<f32>,
+    /// Added to the target speed after a tick with lateral movement.
+    pub sideways: f32,
+    pub vision: f32,
+    pub goal: f32,
+    pub preference: u8,
+    pub speeds_up: bool,
+    /// Once only: added to the speed and to the HP, and the end of rushing.
+    pub kick: f64,
+    pub hp: f32,
+    pub rushing_end: Option<f32>,
+}
+
+impl RaceSolver {
+    /// Whether the skill pass can do anything for this runner at the start.
+    pub(crate) fn has_skill_work(&self) -> bool {
+        self.feels_skills() || self.unapplied_running_skills != 0
+            || self.random_any_request != 0. || self.random_gold_request != 0. || self.activate_count.iter().any(|&n| n != 0)
+            || self.pending_skills.iter().any(|skill| skill.skill_id != "asitame" || self.horse.raw_power > 1200.)
+    }
+
+    /// Whether a skill, also of another runner, has changed anything.
+    #[inline]
+    pub(crate) fn feels_skills(&self) -> bool {
+        !self.timers.values.is_empty() || self.has_modifiers() || self.late_stats_read.get()
+    }
+
+    /// Make up for the ticks up to this one in which the runner slept.
+    #[inline]
+    pub(crate) fn wake(&mut self, tick: u32) {
+        let Some(last) = self.asleep.take() else { return };
+        for _ in last..tick {
+            self.accumulatetime.set((self.accumulatetime.get() as f32 + self.lockstep_dt()) as f64);
+            self.timers.advance_retail(self.lockstep_dt());
+        }
+    }
+
+    #[inline]
+    fn lockstep_dt(&self) -> f32 { 0.0666_f32 }
+
+    pub(crate) fn is_awake(&self) -> bool { self.asleep.is_none() }
+
+    /// Sleep if no skill can start before a place or time, which this returns.
+    /// Only for a runner that has had its turn in `tick`. A new rank, a skill
+    /// of another runner or a duel has to wake it before.
+    pub(crate) fn sleep(&mut self, tick: u32, field: &RaceField) -> Option<(f32, f32)> {
+        let scan = &self.skill_scan;
+        let retail = self.retail.as_ref().unwrap();
+        let position = self.pos as f32;
+        let idle = scan.watched.is_empty() && scan.scheduled.iter().all(|s| s.visits.is_empty() && s.remaining == 0)
+            && self.activated_ids_previous_tick.is_empty() && self.activated_ids_this_tick.is_empty()
+            && self.activate_count_previous_tick == 0 && self.unapplied_running_skills == 0 && !self.retiring_additional_skills
+            && self.pending_overtakes == 0 && self.pending_removal.is_empty() && self.random_gold_reservations.is_empty()
+            && self.random_gold_request <= 0. && self.random_any_request <= 0. && self.activate_count_last_frame == 0
+            && retail.course_events_ready
+            && retail.phase == retail.phase_boundaries.iter().filter(|&&boundary| position >= boundary).count()
+            && self.schedule_holds(Some(field));
+        if !idle { return None; }
+        let mut place = scan.interval_end.min(retail.stretch.until as f64).min(retail.slope.next_start as f64);
+        if retail.slope.region.is_some() { place = place.min(retail.slope.end as f64); }
+        for &boundary in &retail.phase_boundaries { if boundary > position { place = place.min(boundary as f64); } }
+        if !retail.last_straight_entered {
+            if let Some(last) = self.course.straights.last() { place = place.min(last.start.max(self.pos)); }
+        }
+        let now = self.accumulatetime.get();
+        let mut time = scan.interval_time;
+        for &value in &self.timers.values { if value < 0. { time = time.min(now - value); } }
+        // Rounded sums of ticks can get there a little sooner.
+        let (place, time) = (place as f32, time as f32 - 0.2);
+        if place <= position || time <= now as f32 { return None; }
+        self.asleep = Some(tick);
+        Some((place.next_down(), time))
+    }
+
+    pub(crate) fn has_modifiers(&self) -> bool {
+        let entries = |receiver: &retail_physics::AdditiveReceiver| receiver.values().next().is_some();
+        entries(&self.retail_target_modifiers) || entries(&self.retail_accel_modifiers)
+            || !self.active_current_speed_skills.is_empty() || !self.active_lane_speed_skills.is_empty()
+            || !self.active_aux_skills.is_empty() || self.modifiers_one_frame_accel != 0.
+            || self.retail.as_ref().is_some_and(|r| r.pending_hp != 0. || r.rushing.forced_remaining.is_some())
+    }
+
+    pub(crate) fn see(&mut self, visible: u32) {
+        let at = self.field_index.unwrap();
+        let list = &mut self.retail.as_mut().unwrap().lane.visible;
+        list.clear();
+        list.extend(crate::retail_rows::ones(visible).map(|j| crate::retail_rows::among_others(j, at)));
+    }
+
+    /// Where the runner is, which others' skills read too.
+    #[inline]
+    pub(crate) fn stand_at(&mut self, position: f32, lane: f32) {
+        self.pos = position as f64;
+        self.lane = lane as f64;
+    }
+
+    pub(crate) fn show(&mut self, view: SkillView<'_>) {
+        let at = self.field_index.unwrap();
+        self.current_speed = view.speed as f64;
+        self.phase = view.phase;
+        self.is_last_spurt = view.spurting;
+        self.compete_fight_count = view.fights;
+        self.spot_struggle_active = view.struggling;
+        self.move_lane_continue_time = view.lane_time;
+        self.move_lane_continue_direction = view.lane_direction;
+        self.last_spurt_calc_count = view.spurt.count as i32;
+        self.last_spurt_calc_result = view.spurt.result;
+        if let HpPolicy::Game(hp) = &mut self.hp { hp.hp = view.hp as f64; }
+        let retail = self.retail.as_mut().unwrap();
+        if let Some(phase) = view.retail_phase { retail.phase = phase; }
+        retail.observed_speed = view.observed_speed;
+        retail.spurt = view.spurt.clone();
+        if let Some(targets) = view.targets {
+            retail.lane.targets.clear();
+            retail.lane.targets.extend(crate::retail_rows::ones(targets).map(|j| crate::retail_rows::among_others(j, at)));
+        }
+    }
+
+    /// Cross the finish line.
+    pub(crate) fn end_skills(&mut self) {
+        self.retail.as_mut().unwrap().finished = true;
+        self.pending_skills.clear();
+    }
+
+    pub(crate) fn rush(&mut self, starts: bool, time: f32) {
+        self.accumulatetime.set(time as f64);
+        self.is_kakari = starts;
+        self.retail.as_mut().unwrap().rushing.active = starts;
+        if starts {
+            self.temptation_count += 1;
+            self.call_activate_hook("kakari", Perspective::Self_);
+        } else { self.call_deactivate_hook("kakari", Perspective::Self_); }
+    }
+
+    /// Spot struggles have token 1 and duels token 4, as in the ordinary engine.
+    pub(crate) fn compete(&mut self, token: u64, speed: Option<f32>, accel: Option<f32>) {
+        match speed { Some(speed) => self.retail_target_modifiers.register(token, speed), None => self.retail_target_modifiers.remove(token) }
+        match accel { Some(accel) => self.retail_accel_modifiers.register(token, accel), None => self.retail_accel_modifiers.remove(token) }
+    }
+
+    pub(crate) fn release_kept_power(&mut self, gauge: f32, struggled: bool, rushed: bool, field: &RaceField) {
+        self.cp_clean = crate::conserve_power::ConservePowerState::settled(gauge, self.horse.raw_power);
+        self.cp_struggle = struggled;
+        self.cp_kakari = rushed;
+        self.is_last_spurt = true;
+        self.release_conserve_power_now(Some(field));
+    }
+
+    pub(crate) fn take_skill_effects(&mut self, effects: &mut SkillEffects) {
+        for list in [&mut effects.target, &mut effects.accel, &mut effects.shown, &mut effects.lateral] { list.clear(); }
+        let cp = self.cp_accel_token.unwrap_or(u64::MAX);
+        effects.target.extend(self.retail_target_modifiers.values_except_tokens(&[1, 4]));
+        effects.accel.extend(self.retail_accel_modifiers.values_except_tokens(&[cp, 4]));
+        effects.release = self.retail_accel_modifiers.value(cp).unwrap_or(0.);
+        effects.shown.extend(self.active_current_speed_skills.iter().filter(|s| !s.natural_deceleration).map(|s| s.modifier as f32));
+        effects.current = self.retail_current_speed(0.) as f32;
+        effects.lateral.extend(self.active_lane_speed_skills.iter().map(|s| s.modifier as f32));
+        effects.sideways = if self.active_lane_speed_skills.is_empty() { 0. }
+            else { (retail_physics::bounded_stat(self.horse.power as f32) * 0.0002).sqrt() };
+        effects.vision = self.visible_distance() as f32;
+        effects.goal = self.active_aux_skills.iter().rev().find(|s| s.effect_type == SkillType::SetTargetLane)
+            .map_or(0., |s| s.modifier as f32);
+        effects.preference = self.lane_preference_flags();
+        effects.speeds_up = self.pace_cancel_current_speed() > 0. || self.retail_target_modifiers.apply(0.) > 0.;
+        effects.kick = std::mem::take(&mut self.modifiers_one_frame_accel);
+        let retail = self.retail.as_mut().unwrap();
+        effects.hp = std::mem::take(&mut retail.pending_hp);
+        effects.rushing_end = retail.rushing.forced_remaining.take();
     }
 }

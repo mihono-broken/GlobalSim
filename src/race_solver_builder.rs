@@ -457,6 +457,10 @@ pub struct SkillData {
     pub sample_policy: crate::activation_sample_policy::SamplePolicy,
     pub regions: Vec<Region>,
     pub extra_condition: activation_conditions::OptCond,
+    /// Parts of the condition and of the prerequisite, the latter with where it can hold.
+    pub(crate) gate: Option<activation_conditions::Gate>,
+    pub(crate) prerequisite_gate: Option<activation_conditions::Gate>,
+    pub(crate) prerequisite_regions: Vec<Region>,
     pub prerequisite: activation_conditions::OptCond,
     pub cooldown: f64,
     pub cooldown_key: String,
@@ -534,6 +538,7 @@ fn build_skill_data(
         let mut full: Vec<Region> = whole_course.to_vec();
         let mut prerequisite: activation_conditions::OptCond = None;
         let mut stateful_prerequisite = false;
+        let (mut prerequisite_gate, mut prerequisite_regions) = (None, Vec::new());
         if let Some(precondition) = alt.precondition.as_deref() {
             if !precondition.is_empty() {
                 let pre = parse(precondition,"precondition")?;
@@ -543,6 +548,8 @@ fn build_skill_data(
                 if pre_regions.is_empty() {
                     continue;
                 }
+                prerequisite_gate = pre.gate(course, horse, &extra);
+                prerequisite_regions = pre_regions.clone();
                 let bounds = Region::new(pre_regions[0].start, whole_course.last().unwrap().end);
                 full = rmap_one(&full, |r| r.intersect(&bounds));
                 prerequisite = Some(std::rc::Rc::new(move |s, field| {
@@ -596,6 +603,9 @@ fn build_skill_data(
                 sample_policy: op.sample_policy().clone(),
                 regions,
                 extra_condition,
+                gate: op.gate(course, horse, &extra),
+                prerequisite_gate,
+                prerequisite_regions,
                 prerequisite,
                 cooldown: alt.cooldown / 10000.0,
                 cooldown_key: format!("{}{}", skill_id, if alt.condition.contains("is_activate_other_skill_detail") { "#followup" } else { "" }),
@@ -628,6 +638,7 @@ fn build_skill_data(
         wisdom_check: def.wisdom_check,
         sample_policy: crate::activation_sample_policy::SamplePolicy::Immediate,
         regions: after_end,
+        gate: None, prerequisite_gate: None, prerequisite_regions: Vec::new(),
         extra_condition: Some(std::rc::Rc::new(|_s, _f| false)),
         prerequisite: None,
         cooldown: 0.0, cooldown_key: skill_id.to_string(),
@@ -815,6 +826,7 @@ impl RaceSolverBuilder {
                     regions: spurt_start,
                     prerequisite: None,
         cooldown: 0.0, cooldown_key: "asitame".to_string(),
+                    gate: None, prerequisite_gate: None, prerequisite_regions: Vec::new(),
                     extra_condition: Some(std::rc::Rc::new(|s, _f| s.is_last_spurt && s.horse.raw_power > 1200.0 && s.conserve_release_reaches_threshold())),
                     effects: vec![SkillEffect {
                         effect_type: SkillType::Accel,
@@ -847,6 +859,7 @@ impl RaceSolverBuilder {
                     regions: spurt_start,
                     prerequisite: None,
         cooldown: 0.0, cooldown_key: "staminasyoubu".to_string(),
+                    gate: None, prerequisite_gate: None, prerequisite_regions: Vec::new(),
                     extra_condition: Some(std::rc::Rc::new(|s, _f| s.horse.raw_stamina > 1200.0 && s.current_speed >= s.last_spurt_speed)),
                     effects: vec![SkillEffect {
                         effect_type: SkillType::TargetSpeed,
@@ -1062,6 +1075,9 @@ impl RaceSolverBuilder {
                     sd.extra_condition.unwrap_or_else(|| std::rc::Rc::new(|_s, _f| true))
                 } else { std::rc::Rc::new(|_s, _f| false) },
                 effects: sd.effects,
+                gate: sd.gate,
+                prerequisite_gate: sd.prerequisite_gate,
+                prerequisite_regions: sd.prerequisite_regions,
                 prerequisite: sd.prerequisite,
                 prerequisite_satisfied: false,
                 cooldown_cache: Default::default(),

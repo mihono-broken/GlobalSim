@@ -160,6 +160,70 @@ pub(super) struct TickBuffers {
 }
 
 impl RaceField {
+    /// The part of a tick before movement that belongs to skills, for the
+    /// runners that have or feel any, as bits. See `lockstep.rs`.
+    pub(crate) fn start_skill_tick(&self, dt: f32, busy: u32) {
+        self.skill_ticks.set(self.skill_ticks.get() + 1);
+        let mut indices = [0; CAPACITY];
+        let mut count = 0;
+        for i in ones(busy) {
+            self.solvers[i].borrow_mut().prepare_retail_tick(dt, Some(self), false);
+            indices[count] = i;
+            count += 1;
+        }
+        self.run_retail_skills(&indices[..count]);
+        if busy & self.lane_timer_readers == 0 { return; }
+        let block = self.retail_block.unwrap();
+        let mut points = [(0., 0., false); CAPACITY];
+        for (point, s) in points.iter_mut().zip(&self.solvers) {
+            let s = s.borrow();
+            *point = (s.pos as f32, s.lane as f32, s.pos >= s.course.distance);
+        }
+        for i in ones(busy & self.lane_timer_readers) {
+            let (front, side) = blocking_sample(i, &points[..self.n], block);
+            let mut s = self.solvers[i].borrow_mut();
+            s.retail.as_mut().unwrap().front_blocker = front;
+            s.update_retail_blocking(dt as f64, side);
+        }
+    }
+
+    /// The part after movement, with the runners that are awake, have started
+    /// and whose order bands may change, the ranks
+    /// before and after, and the new order. It is [`Self::update`] for the
+    /// runners with skills, without the pacemaker. `ran` tells who had not
+    /// finished before this tick.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn end_skill_tick(&self, dt: f32, time: f64, [busy, moved, banded]: [u32; 3], before: &[usize], ranks: &[usize], order: &[usize],
+        ran: impl Fn(usize) -> bool) {
+        if moved & self.lane_timer_readers != 0 {
+            for i in ones(moved & self.lane_timer_readers) { self.solvers[i].borrow().update_near_lane_timers(dt as f64, Some(self)); }
+        }
+        self.prev_rank_of.borrow_mut().copy_from_slice(&before[..self.n]);
+        if before[..self.n] != ranks[..self.n] {
+            self.rank_of.borrow_mut().copy_from_slice(&ranks[..self.n]);
+            self.order.borrow_mut().copy_from_slice(order);
+        }
+        for i in ones(banded) {
+            // The bands read the rank before this pass, as in `update`.
+            let s = self.solvers[i].borrow();
+            crate::activation_conditions::track_order_bands(&s, time, before[i], &self.order_band_thresholds);
+        }
+        for i in ones(busy) {
+            if before[i] == ranks[i] || !ran(i) { continue; }
+            let mut s = self.solvers[i].borrow_mut();
+            if before[i] < ranks[i] { s.overtake_target_no_order_down_time = 0.0; continue; }
+            let target = order[ranks[i]];
+            let now = s.accumulatetime.get();
+            let mut cooldowns = self.overtake_cooldowns.borrow_mut();
+            if now < *cooldowns.get(&(i, target)).unwrap_or(&-1.0) { continue; }
+            cooldowns.insert((i, target), now + 6.0);
+            s.overtake_target_no_order_up_time = 0.0;
+            s.record_overtakes(1);
+        }
+        self.flush_skill_effects();
+        self.cache_skill_activations();
+    }
+
     fn run_retail_skills(&self, indices: &[usize]) {
         let probing = !self.probes.borrow().is_empty();
         for priority in (0..=i32::from(self.has_priority_one)).rev() {

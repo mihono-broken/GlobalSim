@@ -54,7 +54,7 @@ impl RacePreparer {
 /// calling thread. The handle cannot be sent between threads or shared by them.
 pub struct PreparedRace {
     spec: RaceSpec,
-    skills: Rc<SkillTable>,
+    pub(crate) skills: Rc<SkillTable>,
     initialization: Option<retail_initialization::PreparedInitialization>,
     retail_sections: bool,
     retail_runtime: bool,
@@ -150,13 +150,14 @@ impl PreparedRace {
         Ok(outcome)
     }
 
-    /// [`Self::outcome`] for each seed. Where no skill can fire and the
-    /// processor has AVX2, eight races run in lockstep, with the same results.
+    /// [`Self::outcome`] for each seed. If the processor has AVX2, eight races
+    /// run in lockstep, with the same results.
     pub fn outcomes(&mut self, seeds: &[i64]) -> Vec<Result<RaceOutcome, String>> {
         let mut outcomes = Vec::with_capacity(seeds.len());
         #[cfg(target_arch = "x86_64")]
         for seeds in seeds.chunks(lockstep::LANES) {
-            outcomes.extend(self.lockstep(seeds).unwrap_or_else(|| seeds.iter().map(|&seed| self.outcome(seed)).collect()));
+            let together = self.lockstep(seeds).or_else(|| self.lockstep_with_skills(seeds));
+            outcomes.extend(together.unwrap_or_else(|| seeds.iter().map(|&seed| self.outcome(seed)).collect()));
         }
         #[cfg(not(target_arch = "x86_64"))]
         outcomes.extend(seeds.iter().map(|&seed| self.outcome(seed)));
@@ -179,7 +180,7 @@ impl PreparedRace {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn lockstep(&mut self, seeds: &[i64]) -> Option<Vec<Result<RaceOutcome, String>>> {
+    pub(crate) fn lockstep(&mut self, seeds: &[i64]) -> Option<Vec<Result<RaceOutcome, String>>> {
         if seeds.len() < lockstep::FEWEST_RACES || !lockstep::supported() { return None; }
         self.sample()?;
         let order: Vec<usize> = (0..self.spec.horses.len()).collect();
@@ -189,6 +190,17 @@ impl PreparedRace {
         Some(outcomes.into_iter().zip(seeds).map(|(outcome, &seed)| match outcome {
             Some((mut outcome, _)) => { self.restore_order(&mut outcome); Ok(outcome) }
             // It reached the time limit.
+            None => self.outcome(seed),
+        }).collect())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn lockstep_with_skills(&mut self, seeds: &[i64]) -> Option<Vec<Result<RaceOutcome, String>>> {
+        if seeds.len() < lockstep::FEWEST_RACES || !self.retail_runtime || !lockstep::supported() { return None; }
+        let races = seeds.iter().map(|&seed| Some((self.start(seed).ok()?, self.skills.clone()))).collect::<Option<Vec<_>>>()?;
+        let outcomes = lockstep::run_with_skills(races)?;
+        Some(outcomes.into_iter().zip(seeds).map(|(outcome, &seed)| match outcome {
+            Some(mut outcome) => { self.restore_order(&mut outcome); Ok(outcome) }
             None => self.outcome(seed),
         }).collect())
     }
@@ -297,6 +309,40 @@ pub fn run_gated(races: &mut [&mut PreparedRace], runs: &[GatedRun]) -> Option<V
         }
         Some(outcomes)
     }
+}
+
+/// Whether this processor can run races in lockstep.
+pub fn lockstep_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return lockstep::supported();
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// [`PreparedRace::outcome`] for each race with its seed. Eight at a time share
+/// their movement, also with skills, if the processor has AVX2 and all races
+/// have the same course and number of runners.
+pub fn run_together(races: &mut [(&mut PreparedRace, i64)]) -> Vec<Result<RaceOutcome, String>> {
+    let mut outcomes = Vec::with_capacity(races.len());
+    #[cfg(target_arch = "x86_64")]
+    for races in races.chunks_mut(lockstep::LANES) {
+        let together = (|| {
+            if races.len() < lockstep::FEWEST_RACES || !lockstep::supported() || races.iter().any(|(race, _)| !race.retail_runtime) { return None; }
+            let started = races.iter_mut().map(|(race, seed)| Some((race.start(*seed).ok()?, race.skills.clone())))
+                .collect::<Option<Vec<_>>>()?;
+            lockstep::run_with_skills(started)
+        })();
+        let together = together.unwrap_or_else(|| races.iter().map(|_| None).collect());
+        for ((race, seed), outcome) in races.iter_mut().zip(together) {
+            outcomes.push(match outcome {
+                Some(mut outcome) => { race.restore_order(&mut outcome); Ok(outcome) }
+                None => race.outcome(*seed),
+            });
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    outcomes.extend(races.iter_mut().map(|(race, seed)| race.outcome(*seed)));
+    outcomes
 }
 
 /// Owned output. Frame views borrow this result and remain valid until it drops.

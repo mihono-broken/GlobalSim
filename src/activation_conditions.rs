@@ -36,6 +36,12 @@ pub type FilterFn = Box<dyn Fn(&[Region], f64, &CourseData, &HorseParameters, &R
 
 pub struct Condition {
     pub sample_policy: SamplePolicy,
+    /// Set if its check only changes with a runner's [`SlowState`] or at a
+    /// few distances, given by the course's and the argument.
+    pub(crate) slow: Option<fn(f64, f64) -> Vec<f64>>,
+    /// Set if its check only changes when the race time reaches the argument
+    /// or a second more.
+    timed: bool,
     pub filter_eq: FilterFn,
     pub filter_neq: FilterFn,
     pub filter_lt: FilterFn,
@@ -56,6 +62,8 @@ impl Condition {
     fn new(sample_policy: SamplePolicy) -> Self {
         Condition {
             sample_policy,
+            slow: None,
+            timed: false,
             filter_eq: not_supported(),
             filter_neq: not_supported(),
             filter_lt: not_supported(),
@@ -63,6 +71,11 @@ impl Condition {
             filter_gt: not_supported(),
             filter_gte: not_supported(),
         }
+    }
+
+    fn slow(mut self, distances: fn(f64, f64) -> Vec<f64>) -> Self {
+        self.slow = Some(distances);
+        self
     }
 
     fn eq(mut self, f: FilterFn) -> Self {
@@ -91,6 +104,57 @@ impl Condition {
     }
 }
 
+/// What changes only now and then in a race: phase, corner, final corner,
+/// slope type and rank.
+pub(crate) type SlowState = (usize, i32, bool, i32, usize);
+
+/// A part of a check that has to hold for all of it to hold, and changes only
+/// with the [`SlowState`], at `distances` or at `times`.
+#[derive(Clone)]
+pub(crate) struct Gate {
+    pub check: DynCond,
+    pub distances: Vec<f64>,
+    pub times: Vec<f64>,
+}
+
+impl Op {
+    /// None if no such part is known.
+    pub(crate) fn gate(&self, course: &CourseData, horse: &HorseParameters, extra: &RaceParametersWithSkillId) -> Option<Gate> {
+        match self {
+            Op::Shared(root, _) => root.gate(course, horse, extra),
+            Op::Cmp { cond, arg, .. } => {
+                let (distances, times) = match cond.slow {
+                    Some(distances) => (distances(course.distance, *arg), Vec::new()),
+                    None if cond.timed => (Vec::new(), vec![*arg, *arg + 1.]),
+                    None => return None,
+                };
+                let whole = [Region::new(0., course.distance)];
+                let (_, check) = self.apply(&whole, course, horse, extra).ok()?;
+                Some(Gate { check: check?, distances, times })
+            }
+            Op::And(left, right, _) => match (left.gate(course, horse, extra), right.gate(course, horse, extra)) {
+                (Some(left), Some(right)) => Some(Gate::both(left, right, true)),
+                (left, right) => left.or(right),
+            },
+            // Each side also has its own windows, which this leaves out.
+            Op::Or(left, right, _) => Some(Gate::both(left.gate(course, horse, extra)?, right.gate(course, horse, extra)?, false)),
+            _ => None,
+        }
+    }
+}
+
+impl Gate {
+    fn both(left: Gate, right: Gate, all: bool) -> Gate {
+        let (a, b) = (left.check, right.check);
+        let mut distances = left.distances;
+        distances.extend(right.distances);
+        let mut times = left.times;
+        times.extend(right.times);
+        Gate { distances, times, check: if all { std::rc::Rc::new(move |s, f| a(s, f) && b(s, f)) }
+            else { std::rc::Rc::new(move |s, f| a(s, f) || b(s, f)) } }
+    }
+}
+
 fn immediate() -> Condition {
     Condition::new(SamplePolicy::Immediate)
 }
@@ -105,7 +169,7 @@ pub(crate) fn retail_phase_condition() -> &'static Condition {
                 compare(s.retail.as_ref().map_or(0.,|r|r.phase as f64),arg)
             })))))
         }
-        immediate().eq(filter(|a,b|a==b)).neq(filter(|a,b|a!=b))
+        immediate().slow(|_, _| Vec::new()).eq(filter(|a,b|a==b)).neq(filter(|a,b|a!=b))
             .lt(filter(|a,b|a<b)).lte(filter(|a,b|a<=b))
             .gt(filter(|a,b|a>b)).gte(filter(|a,b|a>=b))
     })
@@ -121,7 +185,10 @@ pub(crate) fn retail_distance_rate_condition() -> &'static Condition {
                 }))))
             })
         }
-        immediate().eq(filter(|a,b|a==b)).neq(filter(|a,b|a!=b))
+        immediate().slow(|distance, arg| {
+            let threshold = ((arg as f32 / 100.0 * distance as f32) + 0.5) as i32 as f64;
+            vec![threshold, threshold + 1.]
+        }).eq(filter(|a,b|a==b)).neq(filter(|a,b|a!=b))
             .lt(filter(|a,b|a<b)).lte(filter(|a,b|a<=b))
             .gt(filter(|a,b|a>b)).gte(filter(|a,b|a>=b))
     })
@@ -137,7 +204,10 @@ pub(crate) fn retail_remaining_distance_condition() -> &'static Condition {
                 }))))
             })
         }
-        immediate().eq(filter(|a,b|a==b)).neq(filter(|a,b|a!=b))
+        immediate().slow(|distance, arg| {
+            let least = (distance - arg).floor();
+            vec![least, least + 1., least + 2.]
+        }).eq(filter(|a,b|a==b)).neq(filter(|a,b|a!=b))
             .lt(filter(|a,b|a<b)).lte(filter(|a,b|a<=b))
             .gt(filter(|a,b|a>b)).gte(filter(|a,b|a>=b))
     })
@@ -167,7 +237,7 @@ pub(crate) fn retail_corner_condition(final_flag: bool) -> &'static Condition {
                 Ok((regions.to_vec(), Some(std::rc::Rc::new(move |s, _| compare(s.corner_value(final_flag) as f64, arg)))))
             })
         }
-        immediate().eq(filter(|a,b|a==b,final_flag)).neq(filter(|a,b|a!=b,final_flag))
+        immediate().slow(|_, _| Vec::new()).eq(filter(|a,b|a==b,final_flag)).neq(filter(|a,b|a!=b,final_flag))
             .lt(filter(|a,b|a<b,final_flag)).lte(filter(|a,b|a<=b,final_flag))
             .gt(filter(|a,b|a>b,final_flag)).gte(filter(|a,b|a>=b,final_flag))
     })
@@ -180,7 +250,7 @@ pub(crate) fn retail_slope_condition() -> &'static Condition {
                 Ok((regions.to_vec(), Some(std::rc::Rc::new(move |s, _| compare(s.slope_type() as f64, arg)))))
             })
         }
-        immediate().eq(filter(|a,b|a==b)).neq(filter(|a,b|a!=b))
+        immediate().slow(|_, _| Vec::new()).eq(filter(|a,b|a==b)).neq(filter(|a,b|a!=b))
             .lt(filter(|a,b|a<b)).lte(filter(|a,b|a<=b))
             .gt(filter(|a,b|a>b)).gte(filter(|a,b|a>=b))
     })
@@ -433,8 +503,7 @@ fn continuous_band_check(cell: &std::cell::Cell<Option<f64>>, t: f64, in_band: b
     t >= 5.0 && in_band && matches!(cell.get(), Some(s) if !s.is_nan())
 }
 
-pub(crate) fn track_order_bands(s: &RaceSolver, rank: usize, thresholds: &[f64; 5]) -> bool {
-    let t = s.accumulatetime.get();
+pub(crate) fn track_order_bands(s: &RaceSolver, t: f64, rank: usize, thresholds: &[f64; 5]) -> bool {
     if t < 5.0 { return false; }
     let rank = rank as f64;
     band_track(&s.order_band_in_200, t, rank <= thresholds[0]);
@@ -1509,7 +1578,7 @@ pub fn make_or(left: Op, right: Op) -> CondResult<Op> {
 
 pub fn build_conditions() -> BTreeMap<String, Condition> {
     let mut c: BTreeMap<String, Condition> = BTreeMap::new();
-    c.insert("accumulatetime".into(), accumulatetime_condition());
+    c.insert("accumulatetime".into(), Condition { timed: true, ..accumulatetime_condition() });
     c.insert(
         "activate_count_all".into(),
         immediate().lte(Box::new(activate_count_all_filter_lte)).gte(Box::new(activate_count_all_filter_gte)),
@@ -1604,8 +1673,8 @@ pub fn build_conditions() -> BTreeMap<String, Condition> {
     c.insert("motivation".into(), value_filter(v_motivation));
     c.insert("near_count".into(), live_simple(lv_near_count));
     c.insert("near_infront_count".into(), live_simple(lv_near_infront_count));
-    c.insert("order".into(), order_filter(order_get_pos));
-    c.insert("order_rate".into(), order_filter(order_rate_get_pos));
+    c.insert("order".into(), order_filter(order_get_pos).slow(|_, _| Vec::new()));
+    c.insert("order_rate".into(), order_filter(order_rate_get_pos).slow(|_, _| Vec::new()));
     c.insert("order_rate_in20_continue".into(), order_in_filter(0.2, cell_order_band_in_200));
     c.insert("order_rate_in40_continue".into(), order_in_filter(0.4, cell_order_band_in_400));
     c.insert("order_rate_in50_continue".into(), order_in_filter(0.5, cell_order_band_in_500));

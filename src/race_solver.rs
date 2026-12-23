@@ -30,7 +30,7 @@ mod retail_impl;
 #[path = "race_solver_variants.rs"]
 mod variants;
 pub(crate) use variants::{LateStats, Probe, StartState};
-pub(crate) use retail_impl::{LockstepRunner, RetailRuntimeConfig, RetailRuntimeState};
+pub(crate) use retail_impl::{LockstepRunner, SkillEffects, SkillView, RetailRuntimeConfig, RetailRuntimeState};
 
 // Extracted Global RaceParamDefine: LaneGap and solver.lane both use
 // course-width units, not metres. CompeteTop has separate entry/active caps.
@@ -427,6 +427,11 @@ pub struct PendingSkill {
     pub rarity: SkillRarity,
     pub trigger: Region,
     pub extra_condition: DynCond,
+    /// Parts of `extra_condition` and `prerequisite` that change rarely.
+    pub(crate) gate: Option<crate::activation_conditions::Gate>,
+    pub(crate) prerequisite_gate: Option<crate::activation_conditions::Gate>,
+    /// Where the prerequisite can hold. Empty if that is not known.
+    pub(crate) prerequisite_regions: Vec<Region>,
     pub prerequisite: crate::activation_conditions::OptCond,
     pub prerequisite_satisfied: bool,
     pub cooldown: f64,
@@ -518,8 +523,14 @@ struct SkillScanIndex {
     priority_one: Vec<usize>,
     windows: Vec<SkillScanWindow>,
     scheduled: [SkillSchedule; 2],
+    /// Those of `prerequisites` that can hold in this interval.
+    watched: Vec<usize>,
+    /// What the gates of this interval have seen.
+    slow: crate::activation_conditions::SlowState,
     interval_start: f64,
     interval_end: f64,
+    /// The race time until which it holds.
+    interval_time: f64,
 }
 
 #[derive(Clone, Default)]
@@ -686,6 +697,9 @@ pub struct RaceSolver {
     armed_scan: bool,
     pub pending_skills: Vec<PendingSkill>,
     skill_scan: SkillScanIndex,
+    /// The last tick of `RaceField::skill_tick` that this runner has seen, if
+    /// it sleeps. See `lockstep.rs`.
+    asleep: Option<u32>,
     pub(crate) section_modifier: Vec<f64>,
     pub(crate) retail: Option<RetailRuntimeState>,
     pub(crate) cp_clean: crate::conserve_power::ConservePowerState,
@@ -912,6 +926,7 @@ impl RaceSolver {
 
             pending_skills: skills,
             skill_scan: SkillScanIndex::default(),
+            asleep: None,
             pending_removal: BTreeSet::new(),
             random_any_request: 0.0,
             random_gold_request: 0.0,
@@ -1449,6 +1464,7 @@ impl RaceSolver {
     }
 
     pub(crate) fn apply_external_effect(&mut self, id: &str, rarity: SkillRarity, effect: SkillEffect, duration: f64, own: bool, field: &RaceField) {
+        self.wake(field.skill_tick());
         self.apply_activation(id, if own { Perspective::Self_ } else { Perspective::Other }, rarity,
                               &[effect], false, Some(field), true, Some(duration), false, 0);
     }
@@ -2194,8 +2210,14 @@ impl RaceSolver {
     /// Compile each priority in its original descending order. Reuse the
     /// visits only while no trigger or individual window endpoint is crossed.
     /// Even skipped details take their turn in the additional-effect pass.
-    fn schedule_skill_windows(&mut self, pos: f64) {
-        let index = &mut self.skill_scan;
+    fn schedule_skill_windows(&mut self, pos: f64, field: Option<&RaceField>) {
+        // Gates only read the position, the time and the slow state.
+        let open = |solver: &Self, gate: &Option<crate::activation_conditions::Gate>|
+            gate.as_ref().is_none_or(|gate| (gate.check)(solver, field));
+        let mut index = std::mem::take(&mut self.skill_scan);
+        index.slow = self.slow_state(field);
+        let now = self.accumulatetime.get();
+        index.interval_time = f64::INFINITY;
         let mut start = f64::NEG_INFINITY;
         let mut end = f64::INFINITY;
         let mut observe = |boundary: f64| {
@@ -2227,11 +2249,49 @@ impl RaceSolver {
                     }
                     if !inside { continue; }
                 }
+                let skill = &self.pending_skills[i];
+                if !skill.stateful_check {
+                    for &distance in skill.gate.iter().flat_map(|gate| &gate.distances) { observe(distance); }
+                    for &time in skill.gate.iter().flat_map(|gate| &gate.times) {
+                        if time > now { index.interval_time = index.interval_time.min(time); }
+                    }
+                    if !open(self, &skill.gate) { continue; }
+                }
                 schedule.visits.push(SkillVisit { index: i, remaining, numeric_floor: schedule.numeric_floor });
             }
         }
+        index.watched.clear();
+        for &i in &index.prerequisites {
+            let skill = &self.pending_skills[i];
+            if !skill.stateful_prerequisite {
+                for region in &skill.prerequisite_regions { observe(region.start); observe(region.end); }
+                for &distance in skill.prerequisite_gate.iter().flat_map(|gate| &gate.distances) { observe(distance); }
+                for &time in skill.prerequisite_gate.iter().flat_map(|gate| &gate.times) {
+                    if time > now { index.interval_time = index.interval_time.min(time); }
+                }
+                let inside = skill.prerequisite_regions.is_empty()
+                    || skill.prerequisite_regions.iter().any(|r| r.start <= pos && pos < r.end);
+                if !inside || !open(self, &skill.prerequisite_gate) { continue; }
+            }
+            index.watched.push(i);
+        }
         index.interval_start = start;
         index.interval_end = end;
+        self.skill_scan = index;
+    }
+
+    #[inline]
+    fn slow_state(&self, field: Option<&RaceField>) -> crate::activation_conditions::SlowState {
+        let rank = field.zip(self.field_index).map_or(0, |(field, i)| field.order_of(i));
+        self.retail.as_ref().map_or((0, 0, false, 0, rank), |r| (r.phase, r.corner, r.final_corner, self.slope_type(), rank))
+    }
+
+    /// Whether the schedule is for here and for these skills.
+    #[inline]
+    fn schedule_holds(&self, field: Option<&RaceField>) -> bool {
+        let scan = &self.skill_scan;
+        self.accumulatetime.get() < scan.interval_time && self.pos >= scan.interval_start && self.pos < scan.interval_end
+            && scan.pending_len == self.pending_skills.len() && scan.slow == self.slow_state(field)
     }
 
     /// A normal tick needs only the current windows' live checks. An activation
@@ -2269,12 +2329,16 @@ impl RaceSolver {
     #[inline]
     pub(crate) fn skip_skill_priority(&mut self, priority: i32, field: &RaceField) -> bool {
         let scan = &self.skill_scan;
-        if !(self.pos >= scan.interval_start && self.pos < scan.interval_end
-            && scan.pending_len == self.pending_skills.len() && scan.prerequisites.is_empty()
+        if !(self.schedule_holds(Some(field))
             && scan.scheduled[priority as usize].remaining == 0
             && self.unapplied_running_skills == 0 && !self.retiring_additional_skills
             && self.pending_removal.is_empty() && self.random_gold_reservations.is_empty()
             && self.random_gold_request <= 0.0 && self.random_any_request <= 0.0) { return false; }
+        for &i in &scan.watched {
+            let sk = &self.pending_skills[i];
+            if sk.priority == priority && (sk.stateful_prerequisite
+                || sk.prerequisite.as_ref().is_some_and(|check| check(self, Some(field)))) { return false; }
+        }
         for visit in &scan.scheduled[priority as usize].visits {
             let sk = &self.pending_skills[visit.index];
             // Asking a check with its own state twice would change it.
@@ -2299,8 +2363,12 @@ impl RaceSolver {
         if priority == Some(1) && self.skill_scan.priority_one.is_empty() { return; }
         // Watch prerequisites before their main trigger is armed. Skill records
         // belong to this solver, so each runner/alternative has its own latch.
-        for at in 0..self.skill_scan.prerequisites.len() {
-            let i = self.skill_scan.prerequisites[at];
+        let scheduled = self.retail.is_some() && priority.is_some() && self.pos.is_finite()
+            && self.skill_scan.windows.len() == self.pending_skills.len();
+        if scheduled && !self.schedule_holds(field) { self.schedule_skill_windows(self.pos, field); }
+        let count = if scheduled { self.skill_scan.watched.len() } else { self.skill_scan.prerequisites.len() };
+        for at in 0..count {
+            let i = if scheduled { self.skill_scan.watched[at] } else { self.skill_scan.prerequisites[at] };
             let sk = &self.pending_skills[i];
             if priority.is_some_and(|p|p!=sk.priority) {continue;}
             let satisfied = !sk.prerequisite_satisfied
@@ -2309,6 +2377,7 @@ impl RaceSolver {
         }
         let pending = &self.pending_skills;
         self.skill_scan.prerequisites.retain(|&i| !pending[i].prerequisite_satisfied);
+        self.skill_scan.watched.retain(|&i| !pending[i].prerequisite_satisfied);
         if self.armed_scan && priority.is_none()
             && !(self.retail.is_some() && self.pending_skills.iter().any(|sk| !sk.anyskill_nodes.is_empty())) {
             self.process_pending_armed(self.pos, field);
@@ -2408,8 +2477,8 @@ impl RaceSolver {
                 && self.random_gold_reservations.is_empty() && pos.is_finite()
                 && self.skill_scan.windows.len() == self.pending_skills.len() =>
             {
-                if !(pos >= self.skill_scan.interval_start && pos < self.skill_scan.interval_end) {
-                    self.schedule_skill_windows(pos);
+                if !self.schedule_holds(field) {
+                    self.schedule_skill_windows(pos, field);
                 }
                 self.visit_scheduled_skills(p as usize, field)
             }
@@ -3620,7 +3689,7 @@ mod movement_tests {
             prerequisite: Some(std::rc::Rc::new(|s, _| s.phase == 0)), prerequisite_satisfied: false,
             cooldown: 1.0, cooldown_key: "999903".into(),
             windows: vec![Region::new(0.0, 2400.0)], effects: vec![], anyskill_nodes: nodes,
-            stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
+            gate: None, prerequisite_gate: None, prerequisite_regions: Vec::new(), stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
         });
         s.skill_cooldowns.insert("999903".into(), f64::INFINITY);
         s.cooldown_generation += 1;
@@ -3674,7 +3743,7 @@ mod movement_tests {
                     })),
                     prerequisite_satisfied: false, cooldown: 0.0, cooldown_key: id,
                     windows: vec![Region::new(0.0, 2400.0)], effects: vec![], anyskill_nodes: vec![100 + i],
-                    stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
+                    gate: None, prerequisite_gate: None, prerequisite_regions: Vec::new(), stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
                 });
             }
             s.activate_count[0] = 1;
@@ -3807,7 +3876,7 @@ mod movement_tests {
                         as crate::activation_conditions::DynCond),
                     prerequisite_satisfied: false, cooldown: if i == 4 { 0.01 } else { 0. },
                     cooldown_key: id, effects: vec![], anyskill_nodes: vec![],
-                    stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
+                    gate: None, prerequisite_gate: None, prerequisite_regions: Vec::new(), stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
                 });
             }
             (s, trace)
@@ -3858,7 +3927,7 @@ mod movement_tests {
                     prerequisite: None, prerequisite_satisfied: false,
                     cooldown: 0., cooldown_key: id, effects: vec![],
                     anyskill_nodes: if matches!(i, 1 | 3) { vec![i] } else { vec![] },
-                    stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
+                    gate: None, prerequisite_gate: None, prerequisite_regions: Vec::new(), stateful_check: true, stateful_prerequisite: false, enabled: true, cooldown_cache: Default::default(),
                 });
             }
             s.activate_count[0] = 2;

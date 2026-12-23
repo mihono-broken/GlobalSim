@@ -19,7 +19,7 @@ mod api;
 mod seed_sampling;
 mod race_workers;
 mod ffi;
-pub use api::{run_gated, GatedOutcome, GatedRun, PreparedRace, RacePreparer, Simulation};
+pub use api::{lockstep_supported, run_gated, run_together, GatedOutcome, GatedRun, PreparedRace, RacePreparer, Simulation};
 pub use variants::{run_variants, Variant};
 #[cfg(feature = "external-geometry")]
 mod geometry_registry;
@@ -907,12 +907,14 @@ impl Race {
         // including prerequisites and skills that can only fire by reservation.
         let observes = |expr: &str| expr.contains("near_lane_time") || expr.contains("blocked_")
             || expr.contains("overtake_target");
-        field.track_lane_timers = race_solver_builder::with_skill_table(|table| {
-            spec.horses.iter().flat_map(|horse| &horse.skills).any(|(id, _, _)| {
+        field.lane_timer_readers = race_solver_builder::with_skill_table(|table| {
+            let reads = |horse: &HorseInputSpec| horse.skills.iter().any(|(id, _, _)| {
                 table.get(id).is_none_or(|def| def.alternatives.iter().any(|alt|
                     observes(&alt.condition) || alt.precondition.as_deref().is_some_and(observes)))
-            })
+            });
+            spec.horses.iter().enumerate().fold(0, |bits, (i, horse)| bits | u32::from(reads(horse)) << i.min(31))
         });
+        field.track_lane_timers = field.lane_timer_readers != 0;
     }
     // Research-only UpdateFirstHorse candidate, disabled unless requested.
     if startup_pass {

@@ -1,4 +1,4 @@
-//! Eight races at a time, for fields in which no skill can fire.
+//! Eight races at a time.
 //!
 //! The races have the same course and number of runners and advance tick by tick
 //! together. Each place in a vector is one race. All steps do the float32 and
@@ -10,6 +10,13 @@
 //! What happens rarely or takes a search (a new pace mode, rushing, the spurt plan,
 //! starting duels) runs for one race at a time, with the functions of the
 //! ordinary engine where there is one.
+//!
+//! Skills are not written anew. Each race with skills keeps a field of the
+//! ordinary engine, whose skill pass runs between observation and movement. It
+//! is told where everyone is, and `dress` gives the vectors what its skills
+//! change. A runner whose skills cannot start for a while sleeps until the
+//! place or time at which one may, or until its rank changes or a skill of
+//! another runner reaches it.
 pub(crate) use crate::eight::LANES;
 use crate::eight::*;
 use crate::retail_geometry::{AnimationSegment, CourseGeometry};
@@ -18,7 +25,7 @@ use crate::retail_physics::{bounded_stat, target_speed_indices};
 use crate::retail_position_keep as pace;
 use crate::retail_random::RetailRandom;
 use crate::retail_rows::ones;
-use crate::race_solver::{LockstepRunner, RetailRuntimeConfig};
+use crate::race_solver::{LockstepRunner, RetailRuntimeConfig, SkillEffects, SkillView};
 use crate::*;
 
 /// The game's largest field. Larger ones run one by one.
@@ -60,7 +67,10 @@ struct Runner {
     spot_started: bool,
     rushing_since: f64,
     finish: Option<(f64, f64)>,
-    spurt_from: f32,
+    spurt: retail_spurt::SpurtState,
+    /// Bits of the lanes that skills prefer.
+    preference: u8,
+    fights: i32,
     spurt_time: Option<f64>,
     spurt_distance: Option<f64>,
     hp_empty: bool,
@@ -71,7 +81,8 @@ struct Runner {
 
 /// What belongs to a race and not to a runner.
 struct Whole {
-    rng: RetailRandom,
+    /// Shared with the race's own field, whose skills may draw too.
+    rng: Rc<RefCell<RetailRandom>>,
     order: Vec<usize>,
     pacemaker: (usize, usize),
     pace_count: usize,
@@ -186,6 +197,40 @@ pub(crate) struct Lockstep {
     /// more than 1,200 power.
     strong: Rows<M>,
     any_strong: bool,
+    /// Races with skills, and which places have one.
+    fields: [Option<Box<(Race, Rc<SkillTable>)>>; LANES],
+    own_skills_f: F,
+    /// Runners with modifiers in the vectors below, as bits.
+    dressed: [u32; LANES],
+    /// Runners that have skills or have felt one, as bits.
+    busy: [u32; LANES],
+    /// Those of them that have to take part in the next skill pass, and until
+    /// where, when and with which rank the others need not.
+    awake: [u32; LANES],
+    wake_place: Rows<F>,
+    wake_time: Rows<F>,
+    /// The rank at the last look at the order bands.
+    band_rank: Rows<[u32; LANES]>,
+    /// What their own lists of visible runners and targets have.
+    told: Rows<[(u32, u32); LANES]>,
+    effects: SkillEffects,
+    /// The speed without the skills that only show in `speed`.
+    current: Rows<F>,
+    shown: Rows<F>,
+    speeds_up: Rows<M>,
+    shift: Rows<F>,
+    sideways: Rows<F>,
+    vision: Rows<F>,
+    any_vision: bool,
+    goal: Rows<F>,
+    moved: Rows<M>,
+    lane_time: Rows<F>,
+    lane_outward: Rows<M>,
+    /// Modifiers in their order of addition.
+    target_mods: Vec<Rows<F>>,
+    accel_mods: Vec<Rows<F>>,
+    shown_mods: Vec<Rows<F>>,
+    lateral_mods: Vec<Rows<F>>,
     gauge: Rows<F>,
     gain_elapsed: Rows<F>,
     /// When the next gain is due, or infinity while the clock stands still.
@@ -228,7 +273,8 @@ pub(crate) struct Lockstep {
 pub(crate) struct Start<'a> {
     /// The same race with any seed and gates.
     pub race: &'a Race,
-    pub seeded: retail_initialization::Initialization,
+    /// None if it is this seed and these gates.
+    pub seeded: Option<retail_initialization::Initialization>,
     /// For each gate from the inside, the place of its runner in `race`.
     pub order: Vec<usize>,
 }
@@ -245,13 +291,14 @@ impl<'a> Start<'a> {
         retail_initialization::initialize_sections_and_rushing(&mut seeded, &runners,
             bundled_courses()?.get(&race.course_id.to_string()).ok_or("Missing retail course")?,
             bundled_parameters()?.get("parameters").ok_or("Missing retail parameters")?)?;
-        Ok(Start { race, seeded, order })
+        Ok(Start { race, seeded: Some(seeded), order })
     }
 
     fn runner(&self, i: usize) -> Option<LockstepRunner> {
+        let Some(seeded) = &self.seeded else { return self.race.field.solvers[i].borrow().lockstep_runner() };
         let mut runner = self.race.field.solvers[self.order[i]].borrow().lockstep_runner()?;
         runner.stand(&self.race.field.solvers[i].borrow())?;
-        runner.seed(self.seeded.horses.get(i)?);
+        runner.seed(seeded.horses.get(i)?);
         Some(runner)
     }
 }
@@ -267,6 +314,35 @@ pub(crate) fn run(races: &[Start<'_>]) -> Option<Vec<Option<(RaceOutcome, Vec<bo
     // Safety: `supported` has checked for the features.
     unsafe { together.finish(races.len()) };
     Some(together.races.into_iter().take(races.len()).map(|race| race.outcome).collect())
+}
+
+/// [`run`] for races with skills, each with the table of its skills. Movement
+/// runs in lockstep, and each race keeps its own field, in which the ordinary
+/// engine's skill pass sees where everyone is.
+pub(crate) fn run_with_skills(races: Vec<(Race, Rc<SkillTable>)>) -> Option<Vec<Option<RaceOutcome>>> {
+    let count = races.len();
+    assert!((1..=LANES).contains(&count));
+    if !supported() { return None; }
+    let mut together = {
+        let starts: Vec<_> = races.iter().map(|(race, _)| Start { race, seeded: None, order: Vec::new() }).collect();
+        Lockstep::new(&starts)?
+    };
+    for (lane, (race, table)) in races.into_iter().enumerate() {
+        for (i, s) in race.field.solvers.iter().enumerate() {
+            let s = s.borrow();
+            // A change of a stat sets it.
+            s.late_stats_read.set(false);
+            together.busy[lane] |= u32::from(s.has_skill_work()) << i;
+            together.awake[lane] = together.busy[lane];
+        }
+        together.fields[lane] = Some(Box::new((race, table)));
+        at_mut(std::slice::from_mut(&mut together.own_skills_f))[0][lane] = f32::from_bits(u32::MAX);
+        // Its own timer ends a release.
+        for row in &mut together.release_timer { at_mut(std::slice::from_mut(row))[0][lane] = f32::NEG_INFINITY; }
+    }
+    // Safety: `supported` has checked for the features.
+    unsafe { together.finish(count) };
+    Some(together.races.into_iter().take(count).map(|race| race.outcome.map(|(outcome, _)| outcome)).collect())
 }
 
 /// The value itself, in a way that the compiler cannot see through. It makes a
@@ -302,7 +378,7 @@ impl Lockstep {
         let distance = course.distance as f32;
         if starts.iter().map(|start| start.race).any(|race| !race.retail_runtime || race.field.n != n || !std::ptr::eq(race.course, course)
             || race.dt != first.dt || race.t != 0. || race.remaining != n
-            || !race.log.skills.borrow().is_empty() || !race.log.pending.borrow().is_empty()) { return None; }
+) { return None; }
         let mut runners: Vec<Vec<Runner>> = Vec::with_capacity(n);
         for i in 0..n {
             runners.push((0..LANES).map(|lane| {
@@ -310,7 +386,7 @@ impl Lockstep {
                     from: start(lane).runner(i)?,
                     pace: Default::default(), passing: ([0; MOST_RUNNERS], 0), duel_group: None,
                     spot_exited: false, spot_latched: false, spot_closed: false, spot_started: false,
-                    rushing_since: 0., finish: None, spurt_from: -1., spurt_time: None, spurt_distance: None,
+                    rushing_since: 0., finish: None, spurt: Default::default(), preference: 0, fights: 0, spurt_time: None, spurt_distance: None,
                     hp_empty: false, kept_rushing: false, kept_struggling: false,
                 })
             }).collect::<Option<_>>()?);
@@ -327,7 +403,15 @@ impl Lockstep {
             let pacemaker = ((0..n).min_by_key(|&i| style(i)).unwrap(), pacemaker.1);
             let count = |style| race.field.exact_style_count(style);
             Whole {
-                rng: start(lane).seeded.rng.clone(),
+                rng: match &start(lane).seeded {
+                    Some(seeded) => Rc::new(RefCell::new(seeded.rng.clone())),
+                    // A free place repeats the race and has its own.
+                    None if lane >= starts.len() => {
+                        let random = race.field.solvers[0].borrow().lockstep_config().unwrap().random.borrow().clone();
+                        Rc::new(RefCell::new(random))
+                    }
+                    None => race.field.solvers[0].borrow().lockstep_config().unwrap().random.clone(),
+                },
                 order, pacemaker, pace_count, pace_handed,
                 front_runners: count(Strategy::Nige),
                 spots: count(Strategy::Nige) > 1 || count(Strategy::Oonige) > 1,
@@ -407,6 +491,12 @@ impl Lockstep {
                 M::from_bits((0..LANES).fold(0, |bits, lane| bits | u32::from(runners[i][lane].from.release.is_some()) << lane))
             } else { M::none() }),
             any_strong: runners.iter().flatten().any(|runner| runner.from.release.is_some()),
+            fields: std::array::from_fn(|_| None), own_skills_f: F::zero(),
+            dressed: [0; LANES], busy: [0; LANES], awake: [0; LANES], wake_place: never, wake_time: never, band_rank: [[0; LANES]; MOST_RUNNERS], told: [[(u32::MAX, u32::MAX); LANES]; MOST_RUNNERS], effects: Default::default(),
+            current: row(&|r| r.speed), shown: row(&|r| r.target), speeds_up: no, shift: zero, sideways: zero,
+            vision: [F::splat(VISION); MOST_RUNNERS], any_vision: false, goal: zero, moved: no,
+            lane_time: zero, lane_outward: no,
+            target_mods: Vec::new(), accel_mods: Vec::new(), shown_mods: Vec::new(), lateral_mods: Vec::new(),
             // The clock starts with the runner.
             gauge: zero, gain_elapsed: [F::splat(-(first.dt as f32)); MOST_RUNNERS], gain_due: [F::splat(1.); MOST_RUNNERS],
             gain_rate: zero, gain_blocked: no, gain_rushed: no, gain_struggled: no, gains_over: no,
@@ -424,7 +514,13 @@ impl Lockstep {
     unsafe fn finish(&mut self, count: usize) {
         // Repeated races need no result.
         while self.races[..count].iter().any(|race| race.outcome.is_none() && !race.left_out) && self.time < LONGEST {
-            if (0..self.n).any(|i| self.delay[i].gt(F::zero()).any()) { self.tick::<true>(); } else { self.tick::<false>(); }
+            let waits = (0..self.n).any(|i| self.delay[i].gt(F::zero()).any());
+            match (waits, self.fields.iter().any(Option::is_some)) {
+                (true, true) => self.tick::<true, true>(),
+                (false, true) => self.tick::<false, true>(),
+                (true, false) => self.tick::<true, false>(),
+                (false, false) => self.tick::<false, false>(),
+            }
         }
     }
 
@@ -634,7 +730,8 @@ impl Lockstep {
                 later_style_ahead,
                 ordinary_nige_count: race.front_runners,
                 behind_gap: race.order.get(rank).map(|&j| (position - at(&self.pos)[j][l]).max(0.)),
-                has_speed_skill: at(&self.spot_speed)[i][l] + at(&self.duel_speed)[i][l] > 0.,
+                has_speed_skill: if self.fields[l].is_some() { Self::lane_flag(&self.speeds_up, i, l) }
+                    else { at(&self.spot_speed)[i][l] + at(&self.duel_speed)[i][l] > 0. },
             };
             let state = &mut runner.pace;
             state.style = match rushing_mode {
@@ -645,7 +742,7 @@ impl Lockstep {
             };
             state.cooldown = at(&self.pace_cooldown)[i][l];
             state.interval = at(&self.pace_interval)[i][l];
-            state.decide(context, &self.config.pace, &mut race.rng);
+            state.decide(context, &self.config.pace, &mut *race.rng.borrow_mut());
             self.show_pace(i, l);
         }
     }
@@ -699,9 +796,13 @@ impl Lockstep {
 
     fn step_rushing(&mut self, i: usize, races: u32) {
         for l in ones(races) {
+            self.wake(i, l);
             let runner = &mut self.runners[i][l];
-            let transition = runner.from.rushing.step(at(&self.pos)[i][l], self.dt, &mut self.races[l].rng);
+            let transition = runner.from.rushing.step(at(&self.pos)[i][l], self.dt, &mut *self.races[l].rng.borrow_mut());
             set_mask(&mut self.rushing[i], l, runner.from.rushing.active);
+            if transition != 0 {
+                if let Some(own) = &self.fields[l] { own.0.field.solvers[i].borrow_mut().rush(transition == 1, self.time); }
+            }
             if transition == 1 {
                 at_mut(&mut self.rush_start)[i][l] = f32::INFINITY;
                 runner.from.rushing_count += 1;
@@ -719,22 +820,195 @@ impl Lockstep {
         for l in ones(races) {
             let from = &self.runners[i][l].from;
             let rate = physics.hp_state_rate(Default::default());
-            let plan = retail_spurt::choose(
-                retail_spurt::Input {
-                    distance: self.distance, position: at(&self.pos)[i][l], hp: at(&self.hp)[i][l],
-                    max_speed: from.spurt_speed, base_speed: from.base_speed[2], wisdom: from.wisdom,
-                },
-                Default::default(),
-                |speed| physics.hp_per_second_with_guts_factor(speed, from.hp_speed, from.hp_ground as f32, Some(from.hp_guts), rate),
-                &mut self.races[l].rng,
-            );
-            // Only a full spurt needs no search, which draws random numbers.
-            if plan.result != 1 { set_mask(&mut self.spare[i], l, false); }
-            let start = if matches!(plan.result, 1 | 2) { plan.start } else { -1. };
-            self.runners[i][l].spurt_from = start;
-            at_mut(&mut self.spurt_start)[i][l] = if start > 0. { start } else { f32::INFINITY };
-            at_mut(&mut self.spurt_speed)[i][l] = plan.speed;
+            let input = retail_spurt::Input {
+                distance: self.distance, position: at(&self.pos)[i][l], hp: at(&self.hp)[i][l],
+                max_speed: from.spurt_speed, base_speed: from.base_speed[2], wisdom: from.wisdom,
+            };
+            let cost = |speed| physics.hp_per_second_with_guts_factor(speed, from.hp_speed, from.hp_ground as f32, Some(from.hp_guts), rate);
+            let mut spurt = self.runners[i][l].spurt.clone();
+            spurt.update(input.position, || {
+                let plan = retail_spurt::choose(input, Default::default(), cost, &mut *self.races[l].rng.borrow_mut());
+                // Only a full spurt needs no search, which draws random numbers.
+                if plan.result != 1 { set_mask(&mut self.spare[i], l, false); }
+                plan
+            });
+            let possible = matches!(spurt.result, 1 | 2) && spurt.start > 0.;
+            at_mut(&mut self.spurt_start)[i][l] = if possible { spurt.start } else { f32::INFINITY };
+            at_mut(&mut self.spurt_speed)[i][l] = spurt.speed;
+            self.runners[i][l].spurt = spurt;
             set_mask(&mut self.planned[i], l, true);
+        }
+    }
+
+    /// Give the vectors what a runner's skills change.
+    fn dress(&mut self, i: usize, l: usize, solver: &mut race_solver::RaceSolver) {
+        let mut effects = std::mem::take(&mut self.effects);
+        solver.take_skill_effects(&mut effects);
+        for (list, rows) in [(&effects.target, &mut self.target_mods), (&effects.accel, &mut self.accel_mods),
+            (&effects.shown, &mut self.shown_mods), (&effects.lateral, &mut self.lateral_mods)] {
+            while rows.len() < list.len() { rows.push([F::zero(); MOST_RUNNERS]); }
+            for (k, row) in rows.iter_mut().enumerate() { at_mut(row)[i][l] = list.get(k).copied().unwrap_or(0.); }
+        }
+        at_mut(&mut self.release_accel)[i][l] = effects.release;
+        at_mut(&mut self.shift)[i][l] = effects.current;
+        at_mut(&mut self.sideways)[i][l] = effects.sideways;
+        at_mut(&mut self.vision)[i][l] = effects.vision;
+        self.any_vision |= effects.vision != VISION;
+        at_mut(&mut self.goal)[i][l] = effects.goal;
+        set_mask(&mut self.speeds_up[i], l, effects.speeds_up);
+        let runner = &mut self.runners[i][l];
+        runner.preference = effects.preference;
+        if effects.kick != 0. {
+            let speed = &mut at_mut(&mut self.current)[i][l];
+            *speed = (*speed as f64 + effects.kick) as f32;
+        }
+        if effects.hp != 0. {
+            let hp = &mut at_mut(&mut self.hp)[i][l];
+            *hp = (*hp + effects.hp).max(0.).min(at(&self.hp_max)[i][l]);
+            if effects.hp > 0. && Self::lane_flag(&self.late, i, l) {
+                runner.spurt.pending = true;
+                set_mask(&mut self.planned[i], l, false);
+            }
+        }
+        if let Some(end) = effects.rushing_end { runner.from.rushing.forced_remaining = Some(end); }
+        self.effects = effects;
+    }
+
+    /// Show a runner's skills what it did. `phase` is that of the last tick, if it may be new.
+    fn show(&mut self, i: usize, l: usize, phase: Option<usize>, s: &mut race_solver::RaceSolver) {
+        let targets = int_at(&self.targets)[i][l];
+        let runner = &self.runners[i][l];
+        s.show(SkillView {
+            speed: at(&self.current)[i][l], observed_speed: at(&self.speed)[i][l], hp: at(&self.hp)[i][l],
+            phase: Self::lane_flag(&self.middle, i, l) as i32 + Self::lane_flag(&self.late, i, l) as i32,
+            retail_phase: phase,
+            spurting: Self::lane_flag(&self.spurting, i, l), spurt: &runner.spurt, fights: runner.fights,
+            struggling: Self::lane_flag(&self.spot_on, i, l),
+            lane_time: at(&self.lane_time)[i][l], lane_direction: Self::lane_flag(&self.lane_outward, i, l) as i32,
+            targets: (self.told[i][l].1 != targets).then_some(targets),
+        });
+        self.told[i][l].1 = targets;
+    }
+
+    /// The skills of one race, between observation and movement.
+    fn run_skills(&mut self, l: usize) {
+        if self.busy[l] == 0 { return; }
+        let Some(own) = self.fields[l].take() else { return };
+        let field = &own.0.field;
+        let tick = field.skill_tick();
+        let sleepers = self.busy[l] & !self.awake[l];
+        for i in ones(sleepers) {
+            if at(&self.pos)[i][l] < at(&self.wake_place)[i][l] && self.time < at(&self.wake_time)[i][l] { continue; }
+            let mut s = field.solvers[i].borrow_mut();
+            s.wake(tick);
+            // Its phase is still the one it fell asleep with.
+            self.show(i, l, None, &mut s);
+            self.awake[l] |= 1 << i;
+        }
+        for i in ones(self.awake[l]) {
+            let visible = int_at(&self.visible)[i][l];
+            let told = &mut self.told[i][l].0;
+            if *told != visible {
+                *told = visible;
+                field.solvers[i].borrow_mut().see(visible);
+            }
+        }
+        race_solver_builder::with_skills(own.1.clone(), || field.start_skill_tick(self.dt, self.awake[l]));
+        let tick = field.skill_tick();
+        let mut changes = self.awake[l];
+        for i in ones(!self.awake[l] & ((1 << self.n) - 1)) {
+            let mut s = field.solvers[i].borrow_mut();
+            if self.busy[l] >> i & 1 == 1 { if s.is_awake() { changes |= 1 << i; } }
+            else if s.feels_skills() {
+                changes |= 1 << i;
+                // It has missed the ticks before.
+                s.accumulatetime.set(self.time as f64);
+            }
+        }
+        for i in ones(changes) {
+            let mut s = field.solvers[i].borrow_mut();
+            let has = s.has_modifiers();
+            if has || self.dressed[l] >> i & 1 == 1 {
+                self.dress(i, l, &mut s);
+                self.dressed[l] = self.dressed[l] & !(1 << i) | u32::from(has) << i;
+            }
+            // The constants of this module come from the stats at the start.
+            if s.late_stats_read.get() { self.races[l].left_out = true; }
+        }
+        self.busy[l] |= changes;
+        self.awake[l] = changes;
+        // Whoever has had its turn may sleep, except for one that reads timers of every tick.
+        if (0..self.n).all(|i| at(&self.delay)[i][l] <= 0.) {
+            for i in ones(changes & !field.lane_timer_readers) {
+                let place = field.solvers[i].borrow_mut().sleep(tick, field);
+                let Some((place, time)) = place else { continue };
+                at_mut(&mut self.wake_place)[i][l] = place;
+                at_mut(&mut self.wake_time)[i][l] = time;
+                self.awake[l] &= !(1 << i);
+            }
+        }
+        self.fields[l] = Some(own);
+    }
+
+    /// Wake a runner in the middle of a tick.
+    fn wake(&mut self, i: usize, l: usize) {
+        if self.busy[l] >> i & 1 == 0 || self.awake[l] >> i & 1 == 1 { return; }
+        let Some(own) = &self.fields[l] else { return };
+        own.0.field.solvers[i].borrow_mut().wake(own.0.field.skill_tick());
+        self.awake[l] |= 1 << i;
+    }
+
+    /// Tell the race's own field what has happened in this tick. `before` has
+    /// the ranks until now.
+    fn end_skills(&mut self, l: usize, before: &Rows<I>) {
+        if self.fields[l].is_none() { return; }
+        for i in ones(self.busy[l] & !self.awake[l]) {
+            if int_at(before)[i][l] != int_at(&self.rank)[i][l] || Self::lane_flag(&self.crossing, i, l) { self.wake(i, l); }
+        }
+        let own = self.fields[l].take().unwrap();
+        let field = &own.0.field;
+        let boundaries = retail_physics::phase_boundaries(self.distance);
+        for (i, s) in field.solvers.iter().enumerate() {
+            s.borrow_mut().stand_at(at(&self.pos)[i][l], at(&self.lane)[i][l]);
+        }
+        let (mut moved, mut banded) = (0, 0);
+        for i in ones(self.busy[l]) {
+            // Every rank pass from five seconds on counts, but the same rank again changes nothing.
+            let rank = int_at(before)[i][l];
+            if self.band_rank[i][l] != rank {
+                banded |= 1 << i;
+                if self.time >= 5. { self.band_rank[i][l] = rank; }
+            }
+        }
+        for i in ones(self.awake[l]) {
+            let mut s = field.solvers[i].borrow_mut();
+            if Self::lane_flag(&self.crossing, i, l) { s.end_skills(); }
+            let started = at(&self.delay)[i][l] <= 0.;
+            moved |= u32::from(started) << i;
+            let from = at(&self.before_pos)[i][l];
+            let phase = if started { boundaries.iter().filter(|&&boundary| from >= boundary).count() } else { 0 };
+            self.show(i, l, Some(phase), &mut s);
+        }
+        let ranks = |rows: &Rows<I>| -> Rows<usize> { std::array::from_fn(|i| int_at(rows)[i][l] as usize) };
+        field.end_skill_tick(self.dt, self.time as f64, [self.awake[l], moved, banded], &ranks(before), &ranks(&self.rank), &self.races[l].order,
+            |i| at(&self.before_pos)[i][l] < self.distance);
+        own.0.log.place_started(field);
+        self.fields[l] = Some(own);
+    }
+
+    /// How long runners pass or are passed, for the skills that read it.
+    fn time_passing(&self, i: usize) {
+        for l in 0..LANES {
+            let Some(own) = &self.fields[l] else { continue };
+            if self.busy[l] & own.0.field.lane_timer_readers & 1 << i == 0 { continue; }
+            let mut s = own.0.field.solvers[i].borrow_mut();
+            let rank = int_at(&self.rank)[i][l];
+            let targeted = (0..self.n).any(|j| int_at(&self.rank)[j][l] > rank && int_at(&self.targets)[j][l] >> i & 1 == 1);
+            let passes = int_at(&self.targets)[i][l] != 0;
+            let advance = |value: f64, on: bool| if on { (value as f32 + self.dt) as f64 } else { 0. };
+            s.overtake_target_time = advance(s.overtake_target_time, targeted);
+            s.overtake_target_no_order_up_time = advance(s.overtake_target_no_order_up_time, passes);
+            s.overtake_target_no_order_down_time = advance(s.overtake_target_no_order_down_time, passes);
         }
     }
 
@@ -742,6 +1016,16 @@ impl Lockstep {
     #[cold]
     fn release_power(&mut self, i: usize, races: u32) {
         for l in ones(races) {
+            self.wake(i, l);
+            if let Some(own) = self.fields[l].take() {
+                let runner = &self.runners[i][l];
+                let mut s = own.0.field.solvers[i].borrow_mut();
+                s.release_kept_power(at(&self.gauge)[i][l], runner.kept_struggling, runner.kept_rushing, &own.0.field);
+                self.dress(i, l, &mut s);
+                drop(s);
+                self.fields[l] = Some(own);
+                continue;
+            }
             let runner = &self.runners[i][l];
             let (mut accel, start) = runner.from.release.unwrap();
             let position = at(&self.pos)[i][l] as f64;
@@ -771,7 +1055,7 @@ impl Lockstep {
             in_space: at(&self.in_space)[i][l], out_space: at(&self.out_space)[i][l],
             inner_blocker: None, inner_blocker_index: None,
         };
-        let mut choice = Choice::new(own_lane, phase, 0, at(&self.lane_max)[i][l], self.config.lane.block.side_lane, side);
+        let mut choice = Choice::new(own_lane, phase, self.runners[i][l].preference, at(&self.lane_max)[i][l], self.config.lane.block.side_lane, side);
         let visible = int_at(&self.visible)[i][l];
         let clear = |choice: &Choice, candidate: f32, end: f32, low: f32, high: f32| {
             choice.open(candidate) && !ones(visible).any(|j| (own <= pos[j][l]) & (pos[j][l] <= end)
@@ -849,9 +1133,10 @@ impl Lockstep {
             (qx * twice_z).wide() - (qw * twice_y).wide())
     }
 
-    /// One tick of all races. `GATE` is set while a runner waits at the start.
+    /// One tick of all races. `GATE` is set while a runner waits at the start,
+    /// and `SKILLS` if a race has a field of its own.
     #[target_feature(enable = "avx2,bmi1,popcnt")]
-    unsafe fn tick<const GATE: bool>(&mut self) {
+    unsafe fn tick<const GATE: bool, const SKILLS: bool>(&mut self) {
         let n = self.n;
         let config = self.config.clone();
         let physics = &*config.physics;
@@ -861,6 +1146,16 @@ impl Lockstep {
         self.time += self.dt;
         let clock = self.time;
         self.observe();
+        let own_skills = M(self.own_skills_f.0);
+        if SKILLS {
+            if self.any_vision { self.look_further(); }
+            for l in 0..LANES { self.run_skills(l); }
+            for i in 0..n {
+                let mut shown = self.target[i];
+                for row in &self.shown_mods { shown = shown + row[i]; }
+                self.shown[i] = shown;
+            }
+        }
 
         // Constants of the steps below.
         let block = config.lane.block;
@@ -955,7 +1250,9 @@ impl Lockstep {
                     let own = M::from_bits((0..LANES).fold(0, |bits, l| bits | u32::from(self.races[l].pacemaker.0 == i) << l));
                     let gap = F::from(leader) - pos;
                     let down = self.pace_down[i];
-                    let ends = down.pick_m(own | (self.spot_speed[i] + self.duel_speed[i]).gt(zero) | gap.ge(self.pace_gap[i]),
+                    let fast = (self.spot_speed[i] + self.duel_speed[i]).gt(zero);
+                    let fast = if SKILLS { own_skills.pick_m(self.speeds_up[i], fast) } else { fast };
+                    let ends = down.pick_m(own | fast | gap.ge(self.pace_gap[i]),
                         gap.le(self.pace_gap[i]));
                     decide = decide | (mode & (pos.ge(self.pace_end[i]) | ends | !self.pace_follows[i]));
                 }
@@ -966,6 +1263,7 @@ impl Lockstep {
 
             // Whom to pass
             let own_target = self.target[i];
+            let own_shown = if SKILLS { self.shown[i] } else { own_target };
             let known = self.targets[i];
             let front_bit = blocked.or_zero_i(front.bit());
             let candidates = self.visible[i] | known;
@@ -975,10 +1273,10 @@ impl Lockstep {
             if union != 0 || known.union() != 0 {
                 for j in ones(union) {
                     let bit = Self::bit(j);
-                    let (speed, target) = (self.speed[j], self.target[j]);
+                    let (speed, target) = (self.speed[j], if SKILLS { self.shown[j] } else { self.target[j] });
                     let in_front = front_bit.has(bit);
                     let compared = (in_front | self.blocked.has(bit)).pick(speed, target);
-                    let ok = compared.lt(own_target) & (in_front | asked.has(bit));
+                    let ok = compared.lt(own_shown) & (in_front | asked.has(bit));
                     eligible = eligible | ok.or_zero_i(bit);
                 }
                 let kept = known & eligible;
@@ -992,6 +1290,7 @@ impl Lockstep {
                     self.targets[i] = if GATE { go.pick_i(next, known) } else { next };
                 }
             }
+            if SKILLS { self.time_passing(i); }
             let passes = self.targets[i].nonzero();
             {
                 let timer = self.cooldown[i];
@@ -1056,7 +1355,7 @@ impl Lockstep {
                     for l in ones(outward) {
                         let normalized = (at(&self.lane)[i][l] / config.lane.outward_normalize).clamp(0., 1.);
                         at_mut(&mut self.outward)[i][l] = (normalized * config.lane.outward_coefficient
-                            + self.races[l].rng.real(0., config.lane.outward_random)).clamp(0., at(&self.lane_max)[i][l]);
+                            + self.races[l].rng.borrow_mut().real(0., config.lane.outward_random)).clamp(0., at(&self.lane_max)[i][l]);
                     }
                     let outward = self.outward[i];
                     let has_outward = outward.same(outward);
@@ -1075,6 +1374,12 @@ impl Lockstep {
                         aim = has_outward.pick((outward.gt(lane) & can_out).pick((lane + step).min(outward), lane), aim);
                         aim = pace_down.pick(F::splat(0.18), aim);
                         aim = has_hp.pick(aim, lane);
+                        if SKILLS {
+                            let goal = self.goal[i];
+                            let out = (goal.gt(lane) & can_out).pick(goal.min(lane + step), lane);
+                            let to_goal = (goal.lt(lane) & can_in).pick(goal.max(lane - step), out);
+                            aim = goal.same(zero).pick(aim, to_goal);
+                        }
                     }
                     if passing.any() {
                         let mut way = lane;
@@ -1096,6 +1401,12 @@ impl Lockstep {
                         for l in ones((passing & passes).bits()) {
                             let found = self.passing(i, l);
                             at_mut(std::slice::from_mut(&mut way))[0][l] = found;
+                        }
+                        let (mut outward, mut has_outward) = (outward, has_outward);
+                        if SKILLS {
+                            let goal = self.goal[i];
+                            outward = has_outward.pick(outward, goal);
+                            has_outward = has_outward | !goal.same(zero);
                         }
                         let further = has_outward & way.ge(lane) & outward.gt(way);
                         let delta = outward - lane;
@@ -1132,7 +1443,7 @@ impl Lockstep {
                 let counts = downward & timer.gt(zero);
                 self.descent_left[i] = whole!(counts.pick(timer - dt, timer));
                 for l in ones(downward.except(counts).bits()) {
-                    let roll = self.races[l].rng.real(0., 100.);
+                    let roll = self.races[l].rng.borrow_mut().real(0., 100.);
                     let on = Self::lane_flag(&self.descending, i, l);
                     let wisdom = self.runners[i][l].from.wisdom;
                     let on = if on { roll >= config.downhill.end_percent }
@@ -1149,11 +1460,16 @@ impl Lockstep {
             if any_spots {
                 let over = self.spot_on[i] & self.spot_timer[i].ge(zero) & go;
                 self.spot_speed[i] = (!over).or_zero(self.spot_speed[i]);
+                if SKILLS { for l in ones(over.bits()) { self.compete(i, l, 1); } }
             }
             let forced = F::splat(config.lane.force_in_threshold).le(lane) & self.has_inner[i];
             let forced = if config.empty_in_move { forced.except(middle | late) } else { M::none() };
             let base = spurting.pick(self.spurt_speed[i], self.section_speed[i]);
             let mut target = base * self.pace_factor[i] + forced.or_zero(self.force_in[i]);
+            if SKILLS {
+                for row in &self.target_mods { target = target + row[i]; }
+                target = target + self.moved[i].or_zero(self.sideways[i]);
+            }
             target = target + descending.pick(self.slope_down[i], self.slope_up[i]);
             target = target + self.spot_speed[i];
             target = target + self.duel_speed[i];
@@ -1177,6 +1493,10 @@ impl Lockstep {
                 let aim = self.lane_target[i].max(zero).min(max);
                 set!(self.lane_target[i], aim);
                 let moves = go.except(close(aim, lane));
+                if SKILLS {
+                    self.moved[i] = self.moved[i].except(go);
+                    self.lane_time[i] = (!go.except(moves)).or_zero(self.lane_time[i]);
+                }
                 if moves.any() {
                     let grown = finished & self.after_goal[i].ge(one);
                     let inward = aim.lt(lane);
@@ -1193,7 +1513,12 @@ impl Lockstep {
                     let old = self.lane_speed[i];
                     let next = old.lt(rate).pick((old.wide() + lateral).round().min(rate), (old.wide() - lateral).round().max(rate)).max(zero);
                     let next = grown.pick(old, next);
-                    let normal = next.min(F::splat(0.6));
+                    let mut normal = next;
+                    if SKILLS {
+                        for row in &self.lateral_mods { normal = normal + row[i]; }
+                        normal = normal.max(zero);
+                    }
+                    let normal = normal.min(F::splat(0.6));
                     let still = close(normal, zero).except(grown);
                     let normal = inward.pick((D::splat(0.) - normal.wide() * (D::splat(1.) + lane.wide())).round(), normal);
                     let sideways = grown.pick(inward.pick(dt.neg(), dt), normal);
@@ -1203,17 +1528,26 @@ impl Lockstep {
                     let moved = moves.except(stopped);
                     self.lane_speed[i] = whole!(moves.pick((moved & close(there, aim)).pick(zero, next), old));
                     self.lane[i] = whole!(moved.pick(there, lane));
+                    if SKILLS {
+                        self.moved[i] = self.moved[i] | moved.except(there.same(lane));
+                        let outward = aim.ge(lane);
+                        let same = !(outward ^ self.lane_outward[i]);
+                        self.lane_time[i] = self.lane_time[i] + (moved & same).or_zero(dt);
+                        self.lane_outward[i] = whole!(moves.pick_m(outward, self.lane_outward[i]));
+                    }
                 }
             }
 
             // Forward
-            let current = self.speed[i];
+            let current = if SKILLS { self.current[i] } else { self.speed[i] };
             let below = current.lt(target);
             let above = current.gt(target);
             let mut accel = {
                 let uphill = self.uphill[i];
                 let of = |phase: usize| uphill.pick(self.accelerations[phase + 3][i], self.accelerations[phase][i]);
                 let base = late.pick(of(2), middle.pick(of(1), of(0)));
+                let mut base = base;
+                if SKILLS { for row in &self.accel_mods { base = base + row[i]; } }
                 let base = base + self.duel_accel[i] + self.release_accel[i];
                 let base = dashing.pick(base + F::splat(physics.accel[3]), base).max(zero);
                 below.or_zero(base)
@@ -1228,8 +1562,16 @@ impl Lockstep {
             speed = current.le(target).pick(speed.min(target), speed.max(target));
             speed = dashing.pick(speed.min(dash_limit), speed);
             speed = speed.min(cap).max(minimum);
-            set!(self.speed[i], speed);
-            let mut stride = speed * dt;
+            let mut actual = speed;
+            if SKILLS {
+                set!(self.current[i], speed);
+                actual = (self.shift[i] + speed).max(minimum).min(cap);
+                let mut shown = target;
+                for row in &self.shown_mods { shown = shown + row[i]; }
+                self.shown[i] = shown;
+            }
+            set!(self.speed[i], actual);
+            let mut stride = actual * dt;
             if GATE { stride = (stride.wide() * fraction).round(); }
 
             // HP
@@ -1290,7 +1632,7 @@ impl Lockstep {
             let crosses = self.pos[i].gt(distance).except(finished) & go;
             self.crossing[i] = crosses;
             self.finished[i] = finished | crosses;
-            set_m!(self.dashing[i], dashing.except(speed.ge(dash_limit)));
+            set_m!(self.dashing[i], dashing.except(actual.ge(dash_limit)));
         }
 
         self.separate();
@@ -1298,12 +1640,40 @@ impl Lockstep {
         if any_spots {
             for l in 0..LANES { if self.races[l].spots { self.struggle(l); } }
         }
+        let before = self.rank;
         self.sort();
+        if SKILLS { for l in 0..LANES { self.end_skills(l, &before); } }
         self.ticks += 1;
         for i in 0..n {
             let crosses = self.crossing[i].bits();
             if crosses != 0 { self.arrive(i, crosses); }
         }
+    }
+
+    /// Visibility for runners whose skills change how far they see.
+    fn look_further(&mut self) {
+        self.any_vision = false;
+        for i in 0..self.n {
+            for l in 0..LANES {
+                let vision = at(&self.vision)[i][l];
+                if vision == VISION { continue; }
+                self.any_vision = true;
+                let (pos, lane) = (at(&self.pos), at(&self.lane));
+                let seen = (0..self.n).filter(|&j| j != i && retail_lane::is_visible(pos[j][l] - pos[i][l], lane[j][l] - lane[i][l], vision));
+                let seen = seen.fold(0, |bits, j| bits | 1 << j);
+                int_at_mut(&mut self.visible)[i][l] = seen;
+            }
+        }
+    }
+
+    /// Tell a race's own field that a runner is in a spot struggle (1) or a duel (4), or no longer.
+    fn compete(&mut self, i: usize, l: usize, token: u64) {
+        self.wake(i, l);
+        let Some(own) = &self.fields[l] else { return };
+        let speed = at(if token == 1 { &self.spot_speed } else { &self.duel_speed })[i][l];
+        let accel = if token == 1 { 0. } else { at(&self.duel_accel)[i][l] };
+        let some = |value: f32| (value != 0.).then_some(value);
+        own.0.field.solvers[i].borrow_mut().compete(token, some(speed), some(accel));
     }
 
     /// Move runners apart who stand in the same place.
@@ -1379,6 +1749,7 @@ impl Lockstep {
             self.dueling[i] = on.except(ends);
             self.duel_speed[i] = (!ends).or_zero(self.duel_speed[i]);
             self.duel_accel[i] = (!ends).or_zero(self.duel_accel[i]);
+            for l in ones(ends.bits()) { self.compete(i, l, 4); }
             goes_on = goes_on | self.dueling[i];
         }
         self.any_duels = goes_on.any();
@@ -1400,6 +1771,7 @@ impl Lockstep {
                 set_mask(&mut self.dueling[i], l, false);
                 at_mut(&mut self.duel_speed)[i][l] = 0.;
                 at_mut(&mut self.duel_accel)[i][l] = 0.;
+                self.compete(i, l, 4);
             }
         }
     }
@@ -1440,6 +1812,8 @@ impl Lockstep {
             at_mut(&mut self.duel_accel)[k][l] = modifier(self.config.duel_accel_coefficients);
             set_mask(&mut self.dueling[k], l, true);
             set_mask(&mut self.dueled[k], l, true);
+            self.runners[k][l].fights += 1;
+            self.compete(k, l, 4);
         }
         self.any_duels = true;
     }
@@ -1477,6 +1851,7 @@ impl Lockstep {
                 if self.runners[i][l].spot_exited || at(&self.spot_timer)[i][l] >= 0. || cutoff {
                     set_mask(&mut self.spot_on[i], l, false);
                     at_mut(&mut self.spot_speed)[i][l] = 0.;
+                    self.compete(i, l, 1);
                 } else { open = true; }
                 continue;
             }
@@ -1505,6 +1880,7 @@ impl Lockstep {
                 set_mask(&mut self.spot_on[j], l, true);
                 at_mut(&mut self.spot_speed)[j][l] = speed;
                 at_mut(&mut self.spot_timer)[j][l] = -seconds as f32;
+                self.compete(j, l, 1);
             }
         }
         self.races[l].spots = open;
@@ -1614,7 +1990,7 @@ impl Lockstep {
                     finish_order: 0, finish_time, finish_time_raw,
                     hp_empty_on_race: Some(runner.hp_empty),
                     start_delay_time: runner.from.delay as f64,
-                    last_spurt_start_distance: if runner.spurt_from > 0. { runner.spurt_from as f64 } else { -1. },
+                    last_spurt_start_distance: if runner.spurt.start > 0. { runner.spurt.start as f64 } else { -1. },
                     actual_last_spurt_start_time: runner.spurt_time,
                     actual_last_spurt_start_distance: runner.spurt_distance,
                     running_style: pace::base_style(runner.from.style) as i32,
@@ -1628,6 +2004,7 @@ impl Lockstep {
             race.skill_events.sort_by(|a, b| a.t.total_cmp(&b.t));
             outcome.skill_events = race.skill_events.iter().map(|event| SkillEvent { horse_index: event.runner,
                 skill_id: None, t: event.t, duration: event.duration, is_unique: false, position: None }).collect();
+            if let Some(own) = self.fields[l].take() { outcome.skill_events = own.0.outcome().skill_events; }
             race.outcome = Some((outcome, (0..self.n).map(|i| Self::lane_flag(&self.spare, i, l)).collect()));
         }
     }
@@ -1747,17 +2124,40 @@ mod tests {
         assert!(spared > 10 && short > 10, "{spared} and {short}");
     }
 
+    /// Every skill of the example's table, ten for each runner of nine.
     #[test]
-    fn a_race_with_skills_stays_with_the_ordinary_engine() {
-        let mut request = json::parse(include_str!("../examples/v77-race.jsonl")).unwrap();
-        let Value::Object(root) = &mut request else { panic!() };
-        let Some(Value::Array(horses)) = root.get_mut("horses") else { panic!() };
-        let Value::Object(horse) = &mut horses[4] else { panic!() };
-        horse.insert("skills".into(), Value::Array(vec![json::num(200331.)]));
-        let mut race = prepare(&request);
-        assert!(run_gated(&mut [&mut race], &[]).is_none());
-        let expected: Vec<_> = (1..=3).map(|seed| race.outcome(seed).unwrap()).collect();
-        let outcomes: Vec<_> = race.outcomes(&[1, 2, 3]).into_iter().map(Result::unwrap).collect();
-        assert_eq!(outcomes, expected);
+    fn races_with_skills_end_as_on_their_own() {
+        if !supported() { return; }
+        let example = json::parse(include_str!("../examples/v77-race.jsonl")).unwrap();
+        let Some(Value::Object(table)) = example.get("skillData") else { panic!() };
+        let mut ids: Vec<&String> = table.keys().collect();
+        let mut rng = RetailRandom::new(5);
+        for i in (1..ids.len()).rev() { ids.swap(i, rng.integer(0, i as i32 + 1) as usize); }
+        let courses = [10504, 10101, 10606, 10903, 10810, 11103, 10311, 10204, 10701];
+        let mut fired = 0;
+        for (kind, ids) in ids.chunks(90).enumerate() {
+            let mut request = request(courses[kind % courses.len()], 9, kind);
+            let Value::Object(root) = &mut request else { panic!() };
+            root.insert("skillData".into(), json::obj(Vec::new()));
+            let Some(Value::Object(held)) = root.get_mut("skillData") else { panic!() };
+            for &id in ids { held.insert(id.clone(), table[id].clone()); }
+            let Some(Value::Array(horses)) = root.get_mut("horses") else { panic!() };
+            for (horse, ids) in horses.iter_mut().zip(ids.chunks(10)) {
+                let Value::Object(horse) = horse else { panic!() };
+                horse.insert("skills".into(), Value::Array(ids.iter().map(|id| json::num(id.parse().unwrap())).collect()));
+            }
+            let mut race = prepare(&request);
+            assert!(race.lockstep(&[1, 2, 3]).is_none(), "gates and stamina are for races without skills");
+            let seeds: Vec<i64> = (1..=8).collect();
+            let started = seeds.iter().map(|&seed| (race.start(seed).unwrap(), race.skills.clone())).collect();
+            let together = run_with_skills(started).expect("a field that fits");
+            for (&seed, outcome) in seeds.iter().zip(together) {
+                let mut outcome = outcome.expect("none of these is left out");
+                race.restore_order(&mut outcome);
+                assert_eq!(outcome, race.outcome(seed).unwrap(), "field {kind}, seed {seed}");
+                fired += outcome.skill_events.iter().filter(|event| event.skill_id.is_some()).count();
+            }
+        }
+        assert!(fired > 1000, "{fired}");
     }
 }
