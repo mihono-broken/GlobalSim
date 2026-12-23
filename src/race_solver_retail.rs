@@ -2,7 +2,7 @@
 //! field passes and skill runtime are wired and differentially validated.
 use super::*;
 use crate::json::Value;
-use crate::retail_geometry::CourseGeometry;
+use crate::retail_geometry::{CourseGeometry, Stretch};
 use crate::retail_initialization::HorseInitialization;
 use crate::retail_lane::{
     self, MoveContext, MoveParameters, MoveState, TargetContext, TargetState,
@@ -566,8 +566,13 @@ pub(crate) struct RetailRuntimeState {
     pub finished: bool,
     pub hp_empty_on_race: bool,
     pub after_goal_time: f32,
-    /// Course-constant phase starts and target-speed sections.
+    /// Course-constant phase starts, whole metres in a 24th of the course,
+    /// start dash limit and target-speed sections.
     phase_boundaries: [f32; 4],
+    section_metres: f32,
+    dash_limit: f32,
+    /// The event geometry around this runner, once its events are ready.
+    stretch: Stretch,
     sections: retail_physics::SectionIndex,
 }
 
@@ -677,6 +682,7 @@ impl RaceSolver {
             .as_ref()
             .map(|g| g.lane_max_at(self.pos as f32))
             .unwrap_or(self.course.max_lane as f32);
+        let dash_limit = config.physics.start_dash_speed(distance);
         self.armed_scan = false;
         self.hill_idx = -1;
         self.slope_per = 0.;
@@ -717,6 +723,9 @@ impl RaceSolver {
             hp_empty_on_race: false,
             after_goal_time: 0.,
             phase_boundaries: retail_physics::phase_boundaries(distance),
+            section_metres: (distance / 24.).floor(),
+            dash_limit,
+            stretch: Stretch::NONE,
             sections: retail_physics::SectionIndex::new(distance),
         });
         Ok(())
@@ -746,6 +755,20 @@ impl RaceSolver {
         retail_physics::apply_additive_modifiers(self.target_speed as f32,
             self.active_current_speed_skills.iter()
                 .filter(|s| !s.natural_deceleration).map(|s| s.modifier as f32))
+    }
+
+    /// The lane limit here. The geometry of the events is that of the course.
+    #[inline]
+    pub(crate) fn update_retail_lane_max(&mut self) {
+        let retail = self.retail.as_mut().unwrap();
+        let Some(geometry) = &retail.config.geometry else { return };
+        let position = self.pos as f32;
+        let same = retail.config.event_geometry.as_ref().is_some_and(|events| Rc::ptr_eq(events, geometry));
+        retail.lane_max = if !same { geometry.lane_max_at(position) } else {
+            if !retail.stretch.covers(position) { retail.stretch = geometry.stretch_at(position); }
+            retail.stretch.lane_max
+        };
+        #[cfg(test)] assert_eq!(retail.lane_max, geometry.lane_max_at(position));
     }
 
     pub(crate) fn retail_lane_context(&self) -> TargetContext {
@@ -825,8 +848,14 @@ impl RaceSolver {
             retail.after_goal_time += dt;
         }
         if let Some(geometry) = &retail.config.event_geometry {
-            (retail.corner, retail.final_corner) = geometry.corner_state_at(
-                self.pos as f32, retail.course_events_ready);
+            if !retail.course_events_ready {
+                (retail.corner, retail.final_corner) = (0, false);
+            } else {
+                let position = self.pos as f32;
+                if !retail.stretch.covers(position) { retail.stretch = geometry.stretch_at(position); }
+                (retail.corner, retail.final_corner) = (retail.stretch.corner, retail.stretch.final_corner);
+                #[cfg(test)] assert_eq!((retail.corner, retail.final_corner), geometry.corner_state_at(position, true));
+            }
         }
         if retail.course_events_ready {
             retail.slope.update(self.pos as f32, &self.course.slopes);
@@ -877,7 +906,7 @@ impl RaceSolver {
         // controller cannot enter a mode or accrue conserve power. Preserve
         // its bookkeeping without constructing the unused live-peer context.
         if retail.pace.mode.is_none() && !self.is_kakari && !retail.pace.rushing
-            && self.pos as f32 >= (self.course.distance as f32 / 24.).floor() * end
+            && self.pos as f32 >= retail.section_metres * end
             && self.pos >= (self.course.distance as i64 / 24) as f64 * end as f64
         {
             retail.pace.style = self.horse.strategy.base_running_style() as usize;
@@ -886,7 +915,7 @@ impl RaceSolver {
             return;
         }
         let rushing_mode = self.is_kakari.then_some(retail.rushing.mode);
-        if retail.pace.begin_tick(self.pos as f32, self.course.distance as f32,
+        if retail.pace.begin_tick(self.pos as f32, retail.section_metres,
             self.horse.strategy as usize, rushing_mode, dt, &retail.config.pace)
         {
             let (pacemaker_pos, pacemaker_style) = if pacemaker == index {
@@ -1275,7 +1304,7 @@ impl RaceSolver {
         } else {
             speed.max(target)
         };
-        let dash_limit = config.physics.start_dash_speed(self.course.distance as f32);
+        let dash_limit = self.retail.as_ref().unwrap().dash_limit;
         if self.start_dash {
             speed = speed.min(dash_limit);
         }

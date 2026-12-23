@@ -485,8 +485,9 @@ impl Parameters {
 pub fn bounded_stat(value: f32) -> f32 {
     value.clamp(1., 2000.)
 }
+/// The same as the float64 root rounded to float32.
 fn root(value: f32) -> f32 {
-    (value as f64).sqrt() as f32
+    value.sqrt()
 }
 pub fn apply_additive_modifiers(base: f32, modifiers: impl IntoIterator<Item = f32>) -> f32 {
     modifiers

@@ -204,11 +204,8 @@ impl RaceField {
                     s.collect_retail_duel_proximity(near.into_iter(), self.n, dt);
                 }
             }
-            let position = s.pos as f32;
-            let r = s.retail.as_mut().unwrap();
-            if let Some(geometry) = &r.config.geometry {
-                r.lane_max = geometry.lane_max_at(position);
-            }
+            s.update_retail_lane_max();
+            let r = s.retail.as_ref().unwrap();
             let observation = retail_lane::LaneObservation {
                 point: Row { position: points[i].0, lane: points[i].1 }, max_lane: r.lane_max,
                 force_in_allowed: r.config.empty_in_move && s.phase < 1,
@@ -233,9 +230,8 @@ impl RaceField {
         }
         for priority in (0..=i32::from(self.has_priority_one)).rev() {
             for &i in indices {
-                self.solvers[i]
-                    .borrow_mut()
-                    .process_skill_priority(Some(priority), Some(self));
+                let mut s = self.solvers[i].borrow_mut();
+                if !s.skip_skill_priority(priority) { s.process_skill_priority(Some(priority), Some(self)); }
             }
         }
         self.flush_skill_effects();
@@ -344,19 +340,33 @@ impl RaceField {
         });
         // Isolated hypothesis: commit new duel participants before evaluating
         // exits, so a same-tick join can sustain its existing partners.
-        for &(i, elapsed) in advanced.iter() {
-            if elapsed > 0. {
-                self.solvers[i].borrow_mut().prepare_retail_duel_start(elapsed, self);
+        if any_straight {
+            for &(i, elapsed) in advanced.iter() {
+                if elapsed > 0. {
+                    self.solvers[i].borrow_mut().prepare_retail_duel_start(elapsed, self);
+                }
             }
         }
         for &(i, elapsed) in advanced.iter() {
-            if elapsed > 0. { self.solvers[i].borrow_mut().latch_active_spot_cutoff(); }
+            // Nobody else can be in a Spot Struggle.
+            if elapsed > 0. && matches!(self.strategies[i], Strategy::Nige | Strategy::Oonige) {
+                self.solvers[i].borrow_mut().latch_active_spot_cutoff();
+            }
         }
-        for &(i, elapsed) in advanced.iter() {
-            if elapsed > 0. {
-                self.solvers[i]
-                    .borrow_mut()
-                    .step_field_conditions(elapsed, Some(self));
+        {
+            let (ranks, previous) = (self.rank_of.borrow(), self.prev_rank_of.borrow());
+            let order = self.order.borrow();
+            let point = |j: usize| (positions[j], lanes[j]);
+            for &(i, elapsed) in advanced.iter() {
+                if !(elapsed > 0.) { continue; }
+                let rank = ranks[i];
+                let neighbors = (rank == previous[i]).then(||
+                    ((rank > 1).then(|| point(order[rank - 2])), order.get(rank).map(|&j| point(j))));
+                let mut s = self.solvers[i].borrow_mut();
+                s.update_retail_near_lane_timers(elapsed, neighbors);
+                #[cfg(test)] assert_eq!(self.ranked_neighbors(i),
+                    ((rank > 1).then(|| order[rank - 2]), order.get(rank).copied()));
+                s.update_competition_mechanics(elapsed, Some(self));
             }
         }
         self.update();

@@ -243,7 +243,8 @@ impl State {
 
     /// Advance the independent pace clocks first. Only a mode exit check
     /// or a fresh decision needs the live field and the shared RNG.
-    pub(crate) fn begin_tick(&mut self, position: f32, distance: f32, strategy: usize,
+    /// `section` is a 24th of the course in whole metres.
+    pub(crate) fn begin_tick(&mut self, position: f32, section: f32, strategy: usize,
         rushing_mode: Option<i32>, dt: f32, p: &Parameters) -> bool {
         if rushing_mode.is_some() != self.rushing {
             self.rushing = rushing_mode.is_some();
@@ -258,7 +259,6 @@ impl State {
             None => base_style(strategy),
         };
         if self.mode.is_some() { return true; }
-        let section = (distance / 24.).floor();
         if !(section * (p.start_section - 1.) <= position && position < section * p.end_section) {
             return false;
         }
@@ -276,7 +276,7 @@ impl State {
 
     #[cfg(test)]
     fn update(&mut self, c: Context, dt: f32, p: &Parameters, rng: &mut impl RandomSource) {
-        if self.begin_tick(c.position, c.distance, c.strategy, c.rushing_mode, dt, p) {
+        if self.begin_tick(c.position, (c.distance / 24.).floor(), c.strategy, c.rushing_mode, dt, p) {
             self.decide(c, p, rng);
         }
     }
@@ -407,18 +407,18 @@ mod tests {
         let fixture = crate::json::parse(include_str!("../tests/fixtures/retail_pacing_port.json")).unwrap();
         let p = Parameters::from_value(fixture.get("parameters").unwrap()).unwrap();
         let mut state = State { cooldown: 0.5, interval: 0.375, ..Default::default() };
-        assert!(!state.begin_tick(725., 2500., 2, None, 0.25, &p));
+        assert!(!state.begin_tick(725., 104., 2, None, 0.25, &p));
         assert_eq!((state.cooldown, state.interval), (0.25, 0.375));
-        assert!(!state.begin_tick(725., 2500., 2, None, 0.25, &p));
+        assert!(!state.begin_tick(725., 104., 2, None, 0.25, &p));
         assert_eq!((state.cooldown, state.interval), (0., 0.125));
-        assert!(state.begin_tick(725., 2500., 2, None, 0.25, &p));
+        assert!(state.begin_tick(725., 104., 2, None, 0.25, &p));
         assert_eq!(state.interval, p.interval);
         state.cooldown = 3.;
-        assert!(state.begin_tick(725., 2500., 2, Some(1), 0.25, &p));
+        assert!(state.begin_tick(725., 104., 2, Some(1), 0.25, &p));
         assert_eq!((state.cooldown, state.style), (0., 3));
         state.mode = Some(Mode::SpeedUp);
-        assert!(state.begin_tick(2400., 2500., 2, Some(1), 0.25, &p));
-        assert!(!state.begin_tick(2400., 2500., 2, None, 0.25, &p));
+        assert!(state.begin_tick(2400., 104., 2, Some(1), 0.25, &p));
+        assert!(!state.begin_tick(2400., 104., 2, None, 0.25, &p));
         assert_eq!(state.mode, None);
     }
 

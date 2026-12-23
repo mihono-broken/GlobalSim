@@ -98,6 +98,7 @@ fn quaternion_multiply(a: Quaternion, b: Quaternion) -> Quaternion {
 // Source samples are immutable. Compute their fixed subtraction and short-arc
 // operands once; interpolation keeps the original float/double rounding order.
 #[derive(Clone, Debug)]
+#[repr(C, align(64))]
 struct AnimationSegment {
     x: f64,
     x_delta: f64,
@@ -116,7 +117,9 @@ impl AnimationSegment {
             for i in 0..4 {
                 q[i] = self.rotation[i] + self.rotation_delta[i] * t;
             }
-            let norm = (dot(q, q) as f64).sqrt() as f32;
+            // The root of a float32, taken in float64 and rounded, is the
+            // float32 root.
+            let norm = dot(q, q).sqrt();
             for v in &mut q { *v /= norm; }
         }
         (x, z, q)
@@ -176,6 +179,23 @@ pub struct CourseGeometry {
     pub final_corner_half: Option<(f32, f32)>,
     pub first_move_lane_point: f32,
     pub empty_in_move: bool,
+}
+
+/// What the course's events set, from one distance until before another.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Stretch {
+    from: f32,
+    until: f32,
+    pub corner: i32,
+    pub final_corner: bool,
+    pub lane_max: f32,
+}
+
+impl Stretch {
+    /// Before the first query.
+    pub const NONE: Stretch = Stretch { from: 0., until: 0., corner: 0, final_corner: false, lane_max: 0. };
+    #[inline]
+    pub fn covers(&self, distance: f32) -> bool { self.from <= distance && distance < self.until }
 }
 
 impl CourseGeometry {
@@ -368,6 +388,17 @@ impl CourseGeometry {
         })
     }
 
+    /// [`Self::corner_state_at`] of a ready runner and [`Self::lane_max_at`],
+    /// with the distance up to which neither can change.
+    pub(crate) fn stretch_at(&self, distance: f32) -> Stretch {
+        let (corner, final_corner) = self.corner_state_at(distance, true);
+        let bounds = self.corner_events.iter().flat_map(|event| [event.0, event.1])
+            .chain(self.lane_max_changes.iter().map(|change| change.0));
+        // A state can hold at a bound only, so it is not kept from there.
+        let until = bounds.filter(|&bound| !(bound < distance)).fold(f32::INFINITY, f32::min);
+        Stretch { from: distance, until, corner, final_corner, lane_max: self.lane_max_at(distance) }
+    }
+
     pub fn corner_state_at(&self, distance: f32, ready: bool) -> (i32, bool) {
         if ready {
             for &(start, end, number, final_corner, straight_clears) in self.corner_events.iter().rev() {
@@ -396,16 +427,16 @@ impl CourseGeometry {
         value
     }
 
-    pub fn position(&self, distance: f32, lane: f32) -> Result<[f32; 2], String> {
+    pub fn position(&self, distance: f32, lane: f32) -> Result<[f32; 2], &'static str> {
         if !distance.is_finite() || distance < 0. || !lane.is_finite() {
-            return Err("Course geometry requires finite nonnegative distance and finite lane".into());
+            return Err("Course geometry requires finite nonnegative distance and finite lane");
         }
         let (distance, length, segments) = if distance > self.distance {
             let a = self.overrun.as_ref().ok_or("Course geometry lacks an overrun animation")?;
             ((distance-self.distance) % a.distance, a.distance, &a.segments)
         } else { (distance, self.distance, &self.segments) };
         let sample = ((distance as f64 / length as f64) * 1000.) as f32;
-        let i = (sample as usize).min(1000);
+        let i = (sample as i32 as usize).min(1000);
         let t = sample - i as f32;
         // The last sample retains its raw rotation, without normalization.
         // Coordinate interpolation still runs, including its signed-zero rules.
@@ -432,9 +463,9 @@ impl CourseGeometry {
         lane: f32,
         mut movement: f32,
         previous_world: [f32; 2],
-    ) -> Result<(f32, [f32; 2]), String> {
+    ) -> Result<(f32, [f32; 2]), &'static str> {
         if !movement.is_finite() || movement < 0. || previous_world.iter().any(|x| !x.is_finite()) {
-            return Err("Invalid course geometry movement".into());
+            return Err("Invalid course geometry movement");
         }
         let current = self.position(distance, lane)?;
         let dx = current[0] - previous_world[0];
