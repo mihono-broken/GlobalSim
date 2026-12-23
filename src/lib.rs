@@ -616,26 +616,138 @@ fn is_usable(
     ok
 }
 
-fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_conditions::Condition>,
-            retail: Option<&retail_initialization::Initialization>, retail_sections:bool,
-            retail_runtime:bool, world_geometry:Option<Rc<retail_geometry::CourseGeometry>>,
-            startup_pass:bool, retain_all_frames:bool, capture_frames:bool,
-            replay_worker: Option<&mut replay_worker::ReplayWorker>,
-            prepared_roster: &mut Option<PreparedRoster>) -> Result<Value, String> {
+/// What the solvers' hooks record. Pending skills have started and wait for
+/// the end of their last effect, which completes the record. Their duration
+/// is the intended one, not the quantized expiry tick.
+#[derive(Clone, Default)]
+struct RaceLog {
+    skills: RefCell<Vec<LoggedSkill>>,
+    conserve_power: RefCell<Vec<(usize, f64)>>,
+    kakari_start: RefCell<BTreeMap<usize, f64>>,
+    /// (runner, skill ID) -> (activation time, unique, modeled duration, ordinal)
+    pending: RefCell<BTreeMap<(usize, i64), (f64, bool, f64, usize)>>,
+    sequence: Cell<usize>,
+    /// Construction visits each horse separately, but the replay records the
+    /// first startup pass across the field before any repeat-pass activation.
+    startup_repeats: RefCell<BTreeSet<usize>>,
+}
+
+#[derive(Clone, Copy)]
+struct LoggedSkill {
+    /// None for rushing, which is not ordered by activation.
+    ordinal: Option<usize>,
+    runner: usize,
+    /// None for rushing.
+    skill: Option<i64>,
+    t: f64,
+    duration: f64,
+    unique: bool,
+}
+
+/// The hooks of runner `runner` that write to `log`.
+fn log_hooks(log: &Rc<RaceLog>, runner: usize, unique_ids: &Rc<BTreeSet<String>>)
+    -> (race_solver::SkillHook, race_solver::SkillHook) {
+    let (on, off, unique_ids) = (log.clone(), log.clone(), unique_ids.clone());
+    let activate = move |s: &mut race_solver::RaceSolver, skill_id: &str, perspective: race_solver::Perspective| {
+        if perspective == race_solver::Perspective::Other { return; }
+        if skill_id == "asitame" {
+            let duration = s.conserve_release_duration();
+            s.cp_clean.record_release(s.accumulatetime.get(), s.pos, duration, s.cp_acc, s.horse.raw_power);
+            on.conserve_power.borrow_mut().push((runner, s.accumulatetime.get()));
+            return;
+        }
+        if skill_id == "kakari" {
+            // Rushing (kakari) is not a real skill id -- record the
+            // start time now; the deactivate hook finalizes the event
+            // with the REAL elapsed duration once it ends (kakari
+            // duration can be extended mid-race by an opponent's
+            // EXTEND_KAKARI skill, so this must be measured at
+            // deactivation, not read from a stored duration here).
+            on.kakari_start.borrow_mut().insert(runner, s.accumulatetime.get());
+            return;
+        }
+        let sid: i64 = match skill_id.parse() {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let next = || { let n = on.sequence.get(); on.sequence.set(n + 1); n };
+        let duration = s.remaining_skill_duration(skill_id, perspective);
+        let unique = unique_ids.contains(skill_id);
+        let t = s.accumulatetime.get();
+        let ordinal = if duration <= 0.0 {
+            let ordinal = next();
+            on.skills.borrow_mut().push(LoggedSkill { ordinal: Some(ordinal), runner, skill: Some(sid), t, duration: 0.0, unique });
+            ordinal
+        } else {
+            // Timed activations end when their last tracked effect ends.
+            // Keep their activation ordinal while waiting for duration finalization.
+            let mut pending = on.pending.borrow_mut();
+            let ordinal = pending.get(&(runner, sid)).map(|x| x.3).unwrap_or_else(next);
+            pending.insert((runner, sid), (t, unique, duration, ordinal));
+            ordinal
+        };
+        if s.retail_startup_repeat { on.startup_repeats.borrow_mut().insert(ordinal); }
+    };
+    let deactivate = move |s: &mut race_solver::RaceSolver, skill_id: &str, perspective: race_solver::Perspective| {
+        if perspective == race_solver::Perspective::Other { return; }
+        if skill_id == "kakari" {
+            let Some(t) = off.kakari_start.borrow_mut().remove(&runner) else { return };
+            off.skills.borrow_mut().push(LoggedSkill { ordinal: None, runner, skill: None, t,
+                duration: s.accumulatetime.get() - t, unique: false });
+            return;
+        }
+        let sid: i64 = match skill_id.parse() {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if s.remaining_skill_duration(skill_id, perspective) > 0.0 { return; }
+        let Some((t, unique, duration, ordinal)) = off.pending.borrow_mut().remove(&(runner, sid)) else { return };
+        off.skills.borrow_mut().push(LoggedSkill { ordinal: Some(ordinal), runner, skill: Some(sid), t, duration, unique });
+    };
+    (Box::new(activate), Box::new(deactivate))
+}
+
+/// A race between two ticks.
+struct Race {
+    field: RaceField,
+    log: Rc<RaceLog>,
+    unique_ids: Vec<Rc<BTreeSet<String>>>,
+    retail_runtime: bool,
+    dt: f64,
+    course: &'static CourseData,
+    start_delays: Vec<Option<f64>>,
+    parameter_orders: Vec<Vec<usize>>,
+    rushing_scores: Vec<stadium_score::RushingScore>,
+    positioning_scores: Vec<stadium_score::PositioningScore>,
+    score_styles: Vec<i32>,
+    finished: Vec<Option<f64>>,
+    finished_step: Vec<Option<f64>>,
+    /// (t, type, runner)
+    competition_events: Vec<(f64, i32, usize)>,
+    duel_counts: Vec<i32>,
+    spot_started: Vec<bool>,
+    /// Selected-player spurt telemetry, independent of replay kind 6, which
+    /// is ReleaseConservePower and does not identify the player.
+    player_last_spurt_t: Option<f64>,
+    t: f64,
+    /// Retail finishers keep moving and can still block or join a duel.
+    /// The other runtime removes them only after recording the tick's events.
+    active: Vec<usize>,
+    remaining: usize,
+    prev_pos: Vec<f64>,
+}
+
+impl Race {
+    /// Build every solver and the field. Nothing has moved yet.
+    fn new(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_conditions::Condition>,
+        retail: Option<&retail_initialization::Initialization>, retail_sections: bool,
+        retail_runtime: bool, world_geometry: Option<Rc<retail_geometry::CourseGeometry>>,
+        startup_pass: bool, prepared_roster: &mut Option<PreparedRoster>) -> Result<Race, String> {
     let course = course_data::get_course(spec.course_id);
     let dt=if retail_runtime {0.0666_f32 as f64} else {DT};
+    let log = Rc::new(RaceLog::default());
+    let mut all_unique_ids = Vec::with_capacity(spec.horses.len());
 
-    let skill_events: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
-    let conserve_power_events: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(Vec::new()));
-    let kakari_start: Rc<RefCell<BTreeMap<usize, f64>>> = Rc::new(RefCell::new(BTreeMap::new()));
-    // (horse_index, skill_id) -> (activation time, isUnique, modeled duration, ordinal), until the
-    // deactivate hook finalizes the record retaining intended duration;
-    // quantized expiry ticks are not the replay duration.
-    let pending_sequence = Rc::new(Cell::new(0usize));
-    // Construction visits each horse separately, but the replay records the
-    // first startup pass across the field before any repeat-pass activation.
-    let startup_repeats = Rc::new(RefCell::new(BTreeSet::new()));
-    let pending_skills: Rc<RefCell<BTreeMap<(usize, i64), (f64, bool, f64, usize)>>> = Rc::new(RefCell::new(BTreeMap::new()));
     // Whether a skill id can actually be built for this race. Some skills'
     // conditions reference tokens this engine doesn't implement and those
     // fail from inside build() (not add_skill()), so a single bad skill
@@ -665,108 +777,15 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
         // skillId (as sent on the wire, e.g. "100011") -> whether the input
         // spec flagged it isUnique. Consulted by the activate hook below;
         // matches race_runner.py's per-horse `unique_ids` set.
-        let unique_ids: BTreeSet<String> = h.skills.iter()
+        let unique_ids: Rc<BTreeSet<String>> = Rc::new(h.skills.iter()
             .filter(|(_, _, is_unique)| *is_unique)
             .map(|(id, _, _)| id.clone())
-            .collect();
+            .collect());
 
-        let horse_index = i;
-        let events = skill_events.clone();
-        let conserve_events = conserve_power_events.clone();
-        let kstart = kakari_start.clone();
-        let pending = pending_skills.clone();
-        let sequence = pending_sequence.clone();
-        let repeats = startup_repeats.clone();
-        builder.on_skill_activate = Some(Box::new(move |s, skill_id, perspective| {
-            if perspective == race_solver::Perspective::Other { return; }
-            if skill_id == "asitame" {
-                let duration = s.conserve_release_duration();
-                s.cp_clean.record_release(s.accumulatetime.get(), s.pos, duration, s.cp_acc, s.horse.raw_power);
-                conserve_events.borrow_mut().push(json::obj(vec![
-                    ("horseIndex", json::num(horse_index as f64)),
-                    ("t", json::num(s.accumulatetime.get())),
-                ]));
-                return;
-            }
-            if skill_id == "kakari" {
-                // Rushing (kakari) is not a real skill id -- record the
-                // start time now; the deactivate hook finalizes the event
-                // with the REAL elapsed duration once it ends (kakari
-                // duration can be extended mid-race by an opponent's
-                // EXTEND_KAKARI skill, so this must be measured at
-                // deactivation, not read from a stored duration here).
-                kstart.borrow_mut().insert(horse_index, s.accumulatetime.get());
-                return;
-            }
-            let sid: i64 = match skill_id.parse() {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            if s.remaining_skill_duration(skill_id, perspective) <= 0.0 {
-                let ordinal = sequence.get();
-                sequence.set(ordinal + 1);
-                if s.retail_startup_repeat { repeats.borrow_mut().insert(ordinal); }
-                events.borrow_mut().push(json::obj(vec![
-                    ("_activationOrder", json::num(ordinal as f64)),
-                    ("horseIndex", json::num(horse_index as f64)),
-                    ("skillId", json::num(sid as f64)),
-                    ("t", json::num(s.accumulatetime.get())),
-                    ("duration", json::num(0.0)),
-                    ("isUnique", json::num(if unique_ids.contains(skill_id) { 1.0 } else { 0.0 })),
-                ]));
-                return;
-            }
-            // Timed activations end when their last tracked effect ends.
-            // Keep their activation ordinal while waiting for duration finalization.
-            let ordinal = pending.borrow().get(&(horse_index, sid)).map(|x| x.3)
-                .unwrap_or_else(|| { let n = sequence.get(); sequence.set(n + 1); n });
-            if s.retail_startup_repeat { repeats.borrow_mut().insert(ordinal); }
-            pending.borrow_mut().insert(
-                (horse_index, sid),
-                (s.accumulatetime.get(), unique_ids.contains(skill_id), s.remaining_skill_duration(skill_id, perspective), ordinal),
-            );
-        }));
-
-        let events2 = skill_events.clone();
-        let kstart2 = kakari_start.clone();
-        let pending2 = pending_skills.clone();
-        builder.on_skill_deactivate = Some(Box::new(move |s, skill_id, perspective| {
-            if perspective == race_solver::Perspective::Other { return; }
-            if skill_id == "kakari" {
-                let start_t = match kstart2.borrow_mut().remove(&horse_index) {
-                    Some(t) => t,
-                    None => return,
-                };
-                events2.borrow_mut().push(json::obj(vec![
-                    ("horseIndex", json::num(horse_index as f64)),
-                    ("skillId", Value::String("kakari".to_string())),
-                    ("t", json::num(start_t)),
-                    ("duration", json::num(s.accumulatetime.get() - start_t)),
-                    ("isUnique", json::num(0.0)),
-                ]));
-                return;
-            }
-            let sid: i64 = match skill_id.parse() {
-                Ok(v) => v,
-                Err(_) => return,
-            };
-            if s.remaining_skill_duration(skill_id, perspective) > 0.0 {
-                return;
-            }
-            let (start_t, is_unique, modeled_duration, ordinal) = match pending2.borrow_mut().remove(&(horse_index, sid)) {
-                Some(v) => v,
-                None => return,
-            };
-            events2.borrow_mut().push(json::obj(vec![
-                ("_activationOrder", json::num(ordinal as f64)),
-                ("horseIndex", json::num(horse_index as f64)),
-                ("skillId", json::num(sid as f64)),
-                ("t", json::num(start_t)),
-                // Intended replay duration, rather than the rounded-up expiry tick.
-                ("duration", json::num(modeled_duration)),
-                ("isUnique", json::num(if is_unique { 1.0 } else { 0.0 })),
-            ]));
-        }));
+        let (activate, deactivate) = log_hooks(&log, i, &unique_ids);
+        builder.on_skill_activate = Some(activate);
+        builder.on_skill_deactivate = Some(deactivate);
+        all_unique_ids.push(unique_ids);
 
         let mut solver = match builder.build() {
             Ok(mut v) => v.pop().unwrap(),
@@ -862,45 +881,53 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
     }
 
     let n = field.n;
-    let mut rushing_scores: Vec<_> = (0..n).map(|_| stadium_score::RushingScore::new()).collect();
-    let mut positioning_scores: Vec<_> = (0..n).map(|_| stadium_score::PositioningScore::new()).collect();
-    let score_styles: Vec<_> = field.solvers.iter().map(|s| s.borrow().horse.strategy.base_running_style()).collect();
-    let mut finished: Vec<Option<f64>> = vec![None; n];
-    let mut finished_step: Vec<Option<f64>> = vec![None; n];
-    let mut frames = replay_worker::FrameCollector::new(replay_worker, n)?;
-    // Most fields finish within this many ticks; longer races grow as before.
-    if capture_frames { frames.reserve(((course.distance.max(0.) / 15.5 / dt) as usize).min(1 << 14) + 128); }
-    let mut competition_events: Vec<Value> = Vec::new();
-    let mut duel_counts: Vec<i32> = field.solvers.iter().map(|s| s.borrow().compete_fight_count).collect();
-    let mut spot_started: Vec<bool> = field.solvers.iter().map(|s| s.borrow().spot_struggle_started).collect();
-
-    // Selected-player spurt telemetry, independent of replay kind 6, which
-    // is ReleaseConservePower and does not identify the player.
-    let mut player_last_spurt_t: Option<f64> = None;
-
-    // Serialize the actual initialized retail state before advancing the first tick.
-    // Samples only read state, so results-only runs skip them.
-    if retail_runtime && capture_frames {
-        frames.capture(0., |i| {
-            let s = field.solvers[i].borrow();
-            let blocker = s.retail.as_ref().and_then(|r| r.front_blocker)
-                .map_or(-1, |(j, _)| j as i32);
-            [s.pos, s.retail.as_ref().map_or(s.current_speed, |r| r.observed_speed as f64),
-             s.hp.hp_value().map(|v| v.max(0.0)).unwrap_or(0.0), s.lane,
-             s.rushing_mode as f64, blocker as f64]
-        })?;
+    let solvers = || field.solvers.iter().map(|s| s.borrow());
+    Ok(Race {
+        log,
+        unique_ids: all_unique_ids,
+        retail_runtime,
+        dt,
+        course,
+        start_delays: (0..n).map(|i| retail.map(|init| init.horses[i].start_delay as f64)).collect(),
+        parameter_orders,
+        rushing_scores: (0..n).map(|_| stadium_score::RushingScore::new()).collect(),
+        positioning_scores: (0..n).map(|_| stadium_score::PositioningScore::new()).collect(),
+        score_styles: solvers().map(|s| s.horse.strategy.base_running_style()).collect(),
+        finished: vec![None; n],
+        finished_step: vec![None; n],
+        competition_events: Vec::new(),
+        duel_counts: solvers().map(|s| s.compete_fight_count).collect(),
+        spot_started: solvers().map(|s| s.spot_struggle_started).collect(),
+        player_last_spurt_t: None,
+        t: 0.0,
+        active: (0..n).collect(),
+        remaining: n,
+        prev_pos: solvers().map(|s| s.pos).collect(),
+        field,
+    })
     }
 
-    let mut t = 0.0f64;
-    // Retail finishers keep moving and can still block or join a duel.
-    // The other runtime removes them only after recording the tick's events.
-    let mut active: Vec<usize> = (0..n).collect();
-    let mut remaining = n;
-    let mut prev_pos: Vec<_> = field.solvers.iter().map(|cell| cell.borrow().pos).collect();
+    fn running(&self) -> bool { self.remaining != 0 && self.t < MAX_RACE_SECONDS }
 
-    while remaining != 0 && t < MAX_RACE_SECONDS {
-        field.step_all(dt, &active);
-        for &i in &active {
+    /// Runner `i` for a replay frame.
+    fn sample(&self, i: usize) -> [f64; 6] {
+        let s = self.field.solvers[i].borrow();
+        let shown = self.retail_runtime || self.finished[i].is_none();
+        let blocker = if let Some(r) = &s.retail { r.front_blocker.map_or(-1, |(j, _)| j as i32) }
+            else if shown { self.field.front_blocker(i, s.pos, s.lane).map_or(-1, |(j, _)| j as i32) }
+            else { -1 };
+        [s.pos, s.retail.as_ref().map_or(s.current_speed, |r| r.observed_speed as f64),
+         s.hp.hp_value().map(|v| v.max(0.0)).unwrap_or(0.0), s.lane,
+         if shown { s.rushing_mode as f64 } else { 0.0 }, blocker as f64]
+    }
+
+    fn tick(&mut self) {
+        let Race { field, retail_runtime, dt, course, rushing_scores, positioning_scores, score_styles, finished,
+            finished_step, competition_events, duel_counts, spot_started, player_last_spurt_t, t, active, remaining,
+            prev_pos, .. } = self;
+        let (retail_runtime, dt, n) = (*retail_runtime, *dt, field.n);
+        field.step_all(dt, active);
+        for &i in active.iter() {
             let s = field.solvers[i].borrow();
             rushing_scores[i].update(s.is_kakari, dt);
             // step_all saves the ranks from before CalcHorseOrder. The scorer
@@ -915,17 +942,17 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
             let crossed = if retail_runtime { pos > course.distance } else { pos >= course.distance };
             if crossed {
                 if retail_runtime {
-                    let end = t as f32 + dt as f32;
+                    let end = *t as f32 + dt as f32;
                     finished_step[i] = Some(end as f64);
                     finished[i] = Some(retail_physics::finish_time(end, dt as f32,
                         prev_pos[i] as f32, pos as f32, course.distance as f32) as f64);
                 } else {
                     let span = pos - prev_pos[i];
                     let frac = if span > 0.0 { (course.distance - prev_pos[i]) / span } else { 0.0 };
-                    finished[i] = Some(t + dt * frac);
-                    finished_step[i] = Some(t + dt);
+                    finished[i] = Some(*t + dt * frac);
+                    finished_step[i] = Some(*t + dt);
                 }
-                remaining -= 1;
+                *remaining -= 1;
             } else {
                 prev_pos[i] = pos;
             }
@@ -935,108 +962,111 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
         if retail_runtime {
             field.order_competition_records();
             for (kind, i) in field.competition_starts.borrow_mut().drain(..) {
-                competition_events.push(json::obj(vec![
-                    ("t", json::num(t + dt)), ("type", json::num(kind as f64)),
-                    ("horseIndex", json::num(i as f64)),
-                ]));
+                competition_events.push((*t + dt, kind, i));
             }
         } else {
-            for &i in &active {
+            for &i in active.iter() {
                 if field.solvers[i].borrow().spot_struggle_started && !spot_started[i] {
-                    competition_events.push(json::obj(vec![
-                        ("t", json::num(t + dt)), ("type", json::num(4.0)),
-                        ("horseIndex", json::num(i as f64)),
-                    ]));
+                    competition_events.push((*t + dt, 4, i));
                     spot_started[i] = true;
                 }
             }
             // Include a duel started on a runner's goal-crossing snapshot.
-            for &i in &active {
+            for &i in active.iter() {
                 let count = field.solvers[i].borrow().compete_fight_count;
                 for _ in duel_counts[i]..count {
-                    competition_events.push(json::obj(vec![
-                        ("t", json::num(t + dt)), ("type", json::num(5.0)),
-                        ("horseIndex", json::num(i as f64)),
-                    ]));
+                    competition_events.push((*t + dt, 5, i));
                 }
                 duel_counts[i] = count;
             }
         }
-        if player_last_spurt_t.is_none() && n > 0 && field.solvers[spec.player_horse_index].borrow().is_last_spurt {
-            player_last_spurt_t = Some(t + dt);
+        if player_last_spurt_t.is_none() && n > 0 && field.solvers[field.player_horse_index].borrow().is_last_spurt {
+            *player_last_spurt_t = Some(*t + dt);
         }
-        if !retail_runtime && remaining < active.len() {
+        if !retail_runtime && *remaining < active.len() {
             active.retain(|&i| finished[i].is_none());
         }
-        t = if retail_runtime {(t as f32+dt as f32) as f64} else {t+dt};
-
-        // Record every tick unconditionally -- real captured finish spreads
-        // can exceed a flat "winner + grace seconds" cutoff (an 18-horse
-        // field with a wide stat spread can spread 10+ seconds), and the
-        // outer while loop already stops on its own once every horse has
-        // finished (or MAX_RACE_SECONDS, a generous safety cap). Truncating
-        // here left late finishers' frames stuck mid-track while their
-        // results still reported the later time, producing a warp/speed-
-        // burst right at the line (matches race_runner.py's fix).
-        if capture_frames { frames.capture(t, |i| {
-                let s = field.solvers[i].borrow();
-                let hp_val = s.hp.hp_value().map(|v| v.max(0.0)).unwrap_or(0.0);
-                let blocker = if retail_runtime || finished[i].is_none() {
-                    if let Some(r)=&s.retail {r.front_blocker.map_or(-1,|(j,_)|j as i32)}
-                    else {field.front_blocker(i, s.pos, s.lane).map(|(j, _)| j as i32).unwrap_or(-1)}
-                } else { -1 };
-                [s.pos, s.retail.as_ref().map_or(s.current_speed, |r| r.observed_speed as f64),
-                 hp_val, s.lane,
-                 if retail_runtime || finished[i].is_none() { s.rushing_mode as f64 } else { 0.0 },
-                 blocker as f64]
-            })?; }
+        *t = if retail_runtime {(*t as f32+dt as f32) as f64} else {*t+dt};
     }
 
-    for i in 0..n {
-        if finished[i].is_none() {
-            finished[i] = Some(t);
-            finished_step[i] = Some(t);
+    /// The results and skills of a race that is over, in the field's order.
+    fn outcome(&self) -> RaceOutcome {
+        let n = self.field.n;
+        let finished: Vec<f64> = self.finished.iter().map(|time| time.unwrap_or(self.t)).collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| finished[a].partial_cmp(&finished[b]).unwrap());
+        let mut order_index = vec![0usize; n];
+        for (rank, &horse_i) in order.iter().enumerate() {
+            order_index[horse_i] = rank;
         }
+        let runners = (0..n).map(|i| {
+            let s = self.field.solvers[i].borrow();
+            RunnerOutcome {
+                finish_order: order_index[i],
+                finish_time: self.finished_step[i].unwrap_or(self.t),
+                finish_time_raw: finished[i],
+                hp_empty_on_race: s.retail.as_ref().map(|r| r.hp_empty_on_race),
+                start_delay_time: self.start_delays[i].unwrap_or(s.start_delay),
+                last_spurt_start_distance: if s.last_spurt_transition > 0.0 { s.last_spurt_transition } else { -1.0 },
+                actual_last_spurt_start_time: s.actual_last_spurt_start_time,
+                actual_last_spurt_start_distance: s.actual_last_spurt_start_distance,
+                running_style: s.horse.strategy.base_running_style(),
+                rushing_start_count: s.temptation_count,
+            }
+        }).collect();
+        let mut skills = self.log.skills.borrow().clone();
+        // Captures retain effect durations past the runner's finish. Use the
+        // modeled duration when its solver stopped before observing expiry.
+        let pending = self.log.pending.borrow();
+        let mut pending: Vec<_> = pending.iter().collect();
+        pending.sort_by_key(|(_, value)| value.3);
+        skills.extend(pending.into_iter().map(|(&(runner, sid), &(t, unique, duration, ordinal))|
+            LoggedSkill { ordinal: Some(ordinal), runner, skill: Some(sid), t, duration, unique }));
+        if self.retail_runtime {
+            // Durations are finalized on expiry, but replay records retain their
+            // activation order. Preserve callback order for simultaneous starts.
+            let repeats = self.log.startup_repeats.borrow();
+            let repeat = |event: &LoggedSkill| event.ordinal.is_some_and(|ordinal| repeats.contains(&ordinal));
+            skills.sort_by(|a, b| a.t.total_cmp(&b.t).then_with(|| repeat(a).cmp(&repeat(b)))
+                .then_with(|| a.ordinal.unwrap_or(usize::MAX).cmp(&b.ordinal.unwrap_or(usize::MAX))));
+        }
+        let skill_events = skills.into_iter().map(|event| SkillEvent { horse_index: event.runner,
+            skill_id: event.skill, t: event.t, duration: event.duration, is_unique: event.unique }).collect();
+        RaceOutcome { runners, skill_events }
     }
 
-    // If the player never entered her own last-spurt phase before the race
-    // ended (MAX_RACE_SECONDS or an HP-exhaustion edge case) -- fall back to
-    // the finish time to preserve this telemetry field's numeric contract.
-    if player_last_spurt_t.is_none() && n > 0 {
-        player_last_spurt_t = Some(finished_step[spec.player_horse_index].unwrap_or(t));
-    }
-
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| finished[a].unwrap().partial_cmp(&finished[b].unwrap()).unwrap());
-    let mut order_index = vec![0usize; n];
-    for (rank, &horse_i) in order.iter().enumerate() {
-        order_index[horse_i] = rank;
-    }
-
-    let mut results = Vec::with_capacity(n);
-    for i in 0..n {
-        let s = field.solvers[i].borrow();
-        let last_spurt = if s.last_spurt_transition > 0.0 { s.last_spurt_transition } else { -1.0 };
-        results.push(json::obj(vec![
-            ("finishOrder", json::num(order_index[i] as f64)),
-            ("finishTime", json::num(finished_step[i].unwrap())),
-            ("finishTimeRaw", json::num(finished[i].unwrap())),
-            ("gutsOrder", json::num(if retail_runtime { parameter_orders[0][i] as f64 } else { 0. })),
-            ("wizOrder", json::num(if retail_runtime { parameter_orders[1][i] as f64 } else { 0. })),
-            ("hpEmptyOnRace", s.retail.as_ref().map_or(Value::Null, |r| Value::Bool(r.hp_empty_on_race))),
-            ("startDelayTime", json::num(retail.map_or(s.start_delay, |init| init.horses[i].start_delay as f64))),
-            ("lastSpurtStartDistance", json::num(last_spurt)),
-            ("actualLastSpurtStartTime", s.actual_last_spurt_start_time.map(json::num).unwrap_or(Value::Null)),
-            ("actualLastSpurtStartDistance", s.actual_last_spurt_start_distance.map(json::num).unwrap_or(Value::Null)),
-            ("runningStyle", json::num(s.horse.strategy.base_running_style() as f64)),
-            ("rushingStartCount", json::num(s.temptation_count as f64)),
-            ("rushingPenaltyCount", json::num(rushing_scores[i].count as f64)),
-            ("positioningPhases", Value::Array(positioning_scores[i].phases.iter().map(|&p| json::num(p as f64)).collect())),
-        ]));
-    }
+    /// The worker's reply.
+    fn reply(&self, spec: &RaceSpec, roster: Option<&PreparedRoster>) -> Value {
+        let Race { field, retail_runtime, parameter_orders, rushing_scores, positioning_scores, .. } = self;
+        let (retail_runtime, n) = (*retail_runtime, field.n);
+        let outcome = self.outcome();
+        // If the player never entered her own last-spurt phase before the race
+        // ended (MAX_RACE_SECONDS or an HP-exhaustion edge case) -- fall back to
+        // the finish time to preserve this telemetry field's numeric contract.
+        let player_last_spurt_t = self.player_last_spurt_t.unwrap_or_else(||
+            outcome.runners.get(spec.player_horse_index).map_or(self.t, |runner| runner.finish_time));
+        let mut results = Vec::with_capacity(n);
+        for (i, runner) in outcome.runners.iter().enumerate() {
+            results.push(json::obj(vec![
+                ("finishOrder", json::num(runner.finish_order as f64)),
+                ("finishTime", json::num(runner.finish_time)),
+                ("finishTimeRaw", json::num(runner.finish_time_raw)),
+                ("gutsOrder", json::num(if retail_runtime { parameter_orders[0][i] as f64 } else { 0. })),
+                ("wizOrder", json::num(if retail_runtime { parameter_orders[1][i] as f64 } else { 0. })),
+                ("hpEmptyOnRace", runner.hp_empty_on_race.map_or(Value::Null, Value::Bool)),
+                ("startDelayTime", json::num(runner.start_delay_time)),
+                ("lastSpurtStartDistance", json::num(runner.last_spurt_start_distance)),
+                ("actualLastSpurtStartTime", runner.actual_last_spurt_start_time.map(json::num).unwrap_or(Value::Null)),
+                ("actualLastSpurtStartDistance", runner.actual_last_spurt_start_distance.map(json::num).unwrap_or(Value::Null)),
+                ("runningStyle", json::num(runner.running_style as f64)),
+                ("rushingStartCount", json::num(runner.rushing_start_count as f64)),
+                ("rushingPenaltyCount", json::num(rushing_scores[i].count as f64)),
+                ("positioningPhases", Value::Array(positioning_scores[i].phases.iter().map(|&p| json::num(p as f64)).collect())),
+            ]));
+        }
 
     if spec.include_popularity {
-        let roster = prepared_roster.as_ref().expect("nonempty race");
+        let roster = roster.expect("nonempty race");
         for (i, runner) in results.iter_mut().enumerate() {
             if let Value::Object(row) = runner {
                 row.insert("popularity".into(), json::num(roster.popularity[i] as f64));
@@ -1046,38 +1076,13 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
             }
         }
     }
-    // Captures retain effect durations past the runner's finish. Use the
-    // modeled duration when its solver stopped before observing expiry.
-    let pending_final = pending_skills.borrow();
-    let mut pending_ordered: Vec<_> = pending_final.iter().collect();
-    pending_ordered.sort_by_key(|(_, value)| value.3);
-    for ((horse_index, sid), (start_t, is_unique, modeled_duration, ordinal)) in pending_ordered {
-        skill_events.borrow_mut().push(json::obj(vec![
-            ("_activationOrder", json::num(*ordinal as f64)),
-            ("horseIndex", json::num(*horse_index as f64)),
-            ("skillId", json::num(*sid as f64)),
-            ("t", json::num(*start_t)),
-            ("duration", json::num(*modeled_duration)),
-            ("isUnique", json::num(if *is_unique { 1.0 } else { 0.0 })),
-        ]));
-    }
-
-    // Solvers no longer step, so no hook can record another event.
-    let mut skill_events_out = std::mem::take(&mut *skill_events.borrow_mut());
-    if retail_runtime {
-        // Durations are finalized on expiry, but replay records retain their
-        // activation order. Preserve callback order for simultaneous starts.
-        let repeats = startup_repeats.borrow();
-        let repeat = |event: &Value| event.get("_activationOrder").and_then(Value::as_f64)
-            .map_or(false, |ordinal| repeats.contains(&(ordinal as usize)));
-        skill_events_out.sort_by(|a, b| a.get_f64("t").unwrap().total_cmp(&b.get_f64("t").unwrap())
-            .then_with(|| repeat(a).cmp(&repeat(b)))
-            .then_with(|| a.get("_activationOrder").and_then(Value::as_f64).unwrap_or(f64::MAX)
-                .total_cmp(&b.get("_activationOrder").and_then(Value::as_f64).unwrap_or(f64::MAX))));
-    }
-    for event in &mut skill_events_out {
-        if let Value::Object(fields) = event { fields.remove("_activationOrder"); }
-    }
+    let skill_events_out = outcome.skill_events.iter().map(|event| json::obj(vec![
+        ("horseIndex", json::num(event.horse_index as f64)),
+        ("skillId", event.skill_id.map_or_else(|| Value::String("kakari".to_string()), |id| json::num(id as f64))),
+        ("t", json::num(event.t)),
+        ("duration", json::num(event.duration)),
+        ("isUnique", json::num(if event.is_unique { 1.0 } else { 0.0 })),
+    ])).collect();
     let mut result = json::obj(vec![
         ("seed", json::num(spec.seed as f64)),
         ("scoreTelemetryVersion", json::num(3.0)),
@@ -1150,9 +1155,13 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
                 }).collect()))
             ])).collect::<Vec<_>>()
         }).collect())),
-        ("competitionEvents", json::arr(competition_events)),
-        ("conservePowerEvents", json::arr(std::mem::take(&mut *conserve_power_events.borrow_mut()))),
-        ("playerLastSpurtTime", json::num(player_last_spurt_t.unwrap_or(t))),
+        ("competitionEvents", json::arr(self.competition_events.iter().map(|&(t, kind, i)| json::obj(vec![
+            ("t", json::num(t)), ("type", json::num(kind as f64)), ("horseIndex", json::num(i as f64)),
+        ])).collect())),
+        ("conservePowerEvents", json::arr(self.log.conserve_power.borrow().iter().map(|&(i, t)| json::obj(vec![
+            ("horseIndex", json::num(i as f64)), ("t", json::num(t)),
+        ])).collect())),
+        ("playerLastSpurtTime", json::num(player_last_spurt_t)),
         ("playerHorseIndex", json::num(spec.player_horse_index as f64)),
     ]);
     if spec.include_skill_effects {
@@ -1198,6 +1207,82 @@ fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_co
             map.insert("experimentalGridVersion".to_string(), json::num(1.0));
         }
     }
+    result
+    }
+}
+
+/// What came of a race, in the order of the request's `horses`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RaceOutcome {
+    pub runners: Vec<RunnerOutcome>,
+    pub skill_events: Vec<SkillEvent>,
+}
+
+/// The fields of the reply's `results`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RunnerOutcome {
+    pub finish_order: usize,
+    pub finish_time: f64,
+    pub finish_time_raw: f64,
+    pub hp_empty_on_race: Option<bool>,
+    pub start_delay_time: f64,
+    pub last_spurt_start_distance: f64,
+    pub actual_last_spurt_start_time: Option<f64>,
+    pub actual_last_spurt_start_distance: Option<f64>,
+    pub running_style: i32,
+    pub rushing_start_count: i32,
+}
+
+/// The fields of the reply's `skillEvents`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkillEvent {
+    pub horse_index: usize,
+    /// None for rushing, which the reply calls `kakari`.
+    pub skill_id: Option<i64>,
+    pub t: f64,
+    pub duration: f64,
+    pub is_unique: bool,
+}
+
+impl RaceOutcome {
+    /// Map a gate-order outcome back to request order, as `restore_request_order`.
+    fn restore_order(&mut self, perm: &[usize]) {
+        let runners = self.runners.clone();
+        for (internal, runner) in runners.into_iter().enumerate() { self.runners[perm[internal]] = runner; }
+        for event in &mut self.skill_events { event.horse_index = perm[event.horse_index]; }
+    }
+}
+
+fn run_race(spec: &RaceSpec, conditions: &'static BTreeMap<String, activation_conditions::Condition>,
+            retail: Option<&retail_initialization::Initialization>, retail_sections:bool,
+            retail_runtime:bool, world_geometry:Option<Rc<retail_geometry::CourseGeometry>>,
+            startup_pass:bool, retain_all_frames:bool, capture_frames:bool,
+            replay_worker: Option<&mut replay_worker::ReplayWorker>,
+            prepared_roster: &mut Option<PreparedRoster>) -> Result<Value, String> {
+    let mut race = Race::new(spec, conditions, retail, retail_sections, retail_runtime, world_geometry,
+        startup_pass, prepared_roster)?;
+    let n = race.field.n;
+    let mut frames = replay_worker::FrameCollector::new(replay_worker, n)?;
+    if capture_frames {
+        // Most fields finish within this many ticks; longer races grow as before.
+        frames.reserve(((race.course.distance.max(0.) / 15.5 / race.dt) as usize).min(1 << 14) + 128);
+        // Serialize the actual initialized retail state before advancing the first tick.
+        // Samples only read state, so results-only runs skip them.
+        if retail_runtime { frames.capture(0., |i| race.sample(i))?; }
+    }
+    while race.running() {
+        race.tick();
+        // Record every tick unconditionally -- real captured finish spreads
+        // can exceed a flat "winner + grace seconds" cutoff (an 18-horse
+        // field with a wide stat spread can spread 10+ seconds), and the
+        // loop already stops on its own once every horse has
+        // finished (or MAX_RACE_SECONDS, a generous safety cap). Truncating
+        // here left late finishers' frames stuck mid-track while their
+        // results still reported the later time, producing a warp/speed-
+        // burst right at the line (matches race_runner.py's fix).
+        if capture_frames { frames.capture(race.t, |i| race.sample(i))?; }
+    }
+    let mut result = race.reply(spec, prepared_roster.as_ref());
     match frames.finish()? {
         _ if !capture_frames => Ok(result),
         replay_worker::CollectedFrames::Numeric(frames) => Ok(encode_frames(result, frames, retain_all_frames)),

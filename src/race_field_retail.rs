@@ -2,7 +2,7 @@
 //! matching it does not establish official-game parity.
 use super::*;
 use crate::retail_lane::{self, Row};
-use crate::retail_rows::{ones, Four, Rows, CAPACITY};
+use crate::retail_rows::{ones, Rows, CAPACITY};
 
 /// Front blocking includes finishers; the side-time counters do not. Both
 /// queries observe the same post-skill positions before any runner moves.
