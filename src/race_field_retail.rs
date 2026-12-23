@@ -416,9 +416,9 @@ impl RaceField {
                 if !(elapsed > 0.) { continue; }
                 let mut s = self.solvers[i].borrow_mut();
                 #[cfg(test)] let expected = {
-                    let other = s.clone();
-                    other.update_near_lane_timers(elapsed, Some(self));
-                    other.near_lane_timers()
+                    let before = s.near_lane_timers();
+                    s.update_near_lane_timers(elapsed, Some(self));
+                    s.set_near_lane_timers(before)
                 };
                 s.update_retail_near_lane_timers(elapsed, if ranks[i] == previous[i] { near_lane[i] } else { [false; 3] });
                 #[cfg(test)] assert_eq!(s.near_lane_timers(), expected);

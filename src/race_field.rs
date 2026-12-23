@@ -196,6 +196,11 @@ impl RaceField {
         self.probes.borrow().iter().filter(|probe| probe.race == race).map(|probe| probe.skill.clone()).collect()
     }
 
+    /// Whether the player is where one of the watched skills can activate.
+    pub(crate) fn can_activate(&self, position: f64) -> bool {
+        self.probes.borrow().iter().any(|probe| probe.skill.trigger.start <= position && position < probe.skill.trigger.end)
+    }
+
     pub(crate) fn stop_watching(&self, race: usize) {
         self.probes.borrow_mut().retain(|probe| probe.race != race);
     }

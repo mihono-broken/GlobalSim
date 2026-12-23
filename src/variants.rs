@@ -1,4 +1,4 @@
-//! Races that differ only in skills of one runner.
+//! Races that differ only in skills, speed or stamina of one runner.
 //!
 //! Until such a skill activates, the race is the same as without it, as long as
 //! it draws the same random numbers. So one race runs without any of the extra
@@ -6,12 +6,20 @@
 //! has it goes on from a copy of a moment before and takes its own course. A
 //! race whose skills never activate ends like the shared one.
 //!
+//! Speed and stamina matter for the first time in the last third of a race,
+//! unless a skill asks for HP before. Until then, the shared race only keeps
+//! count of the HP that each of the others has left.
+//!
 //! Races that cannot share a beginning run on their own, with the same result.
-use crate::race_solver::{PendingSkill, Probe, StartState};
+use crate::race_solver::{LateStats, PendingSkill, Probe, StartState};
 use crate::*;
 
-/// Ticks between two copies of the shared race.
+/// Ticks between two copies of the shared race, while a skill can activate at
+/// any time and while only the stats of the others wait to matter.
 const COPY_INTERVAL: usize = 48;
+const LATE_COPY_INTERVAL: usize = 240;
+/// More than a runner covers in a tick, in metres.
+const TICK_REACH: f64 = 2.5;
 
 /// One of the races, and the skills of the player that others may not have.
 pub struct Variant<'a> {
@@ -26,6 +34,9 @@ struct Member {
     order: Vec<(String, usize, Option<usize>)>,
     /// Its extra skills that were over at the start, such as those that raise a stat.
     spent: Vec<String>,
+    late: LateStats,
+    /// Which of the followed stats these are, if they are not those of the shared race.
+    followed: Option<usize>,
 }
 
 /// Races with the same beginning.
@@ -63,7 +74,7 @@ pub fn run_variants(variants: &mut [Variant<'_>], seed: i64) -> Vec<Result<RaceO
 
 /// Add the race to the family with its beginning, or start a new one. Gives
 /// it back if it cannot share one.
-fn join(families: &mut Vec<Family>, mut race: Race, index: usize, extra: &BTreeSet<String>) -> Result<(), Race> {
+fn join(families: &mut Vec<Family>, race: Race, index: usize, extra: &BTreeSet<String>) -> Result<(), Race> {
     let player = race.field.player_horse_index;
     let copyable = race.field.solvers.iter().all(|s| s.borrow().copyable());
     let mut solver = race.field.solvers[player].borrow_mut();
@@ -81,7 +92,9 @@ fn join(families: &mut Vec<Family>, mut race: Race, index: usize, extra: &BTreeS
     drop(solver);
     let spent = spent.unwrap_or_default();
     let start = race.start_state(&spent);
-    let member = Member { index, unique_ids: race.unique_ids[player].clone(), order, spent: spent.clone() };
+    let late = race.field.solvers[player].borrow().late_stats();
+    let member = Member { index, unique_ids: race.unique_ids[player].clone(), order, spent: spent.clone(), late,
+        followed: None };
     let probes = extras.into_iter().map(|skill| Probe { race: index, skill });
     match families.iter_mut().find(|family| family.start == start) {
         Some(family) => {
@@ -107,13 +120,39 @@ impl Family {
         // Any member's table has the skills that all of them have.
         let shared = &*variants[members[0].index].race;
         race.field.watch(probes);
+        let mut late: Vec<LateStats> = Vec::new();
+        {
+            let mut runner = race.field.solvers[player].borrow_mut();
+            let own = runner.late_stats();
+            for member in members.iter_mut().filter(|member| member.late != own) {
+                let known = late.iter().position(|stats| *stats == member.late);
+                member.followed = Some(known.unwrap_or_else(|| { late.push(member.late); late.len() - 1 }));
+            }
+            runner.follow_late_stats(&late);
+        }
+        // Where speed starts to matter.
+        let last_third = race.course.distance / 24.0 * 16.0;
         let mut copy = race.fork();
-        let mut ticks = 0;
+        let (mut since_copy, mut copied_late) = (0, false);
         while race.running() && !members.is_empty() {
-            if ticks % COPY_INTERVAL == 0 && ticks > 0 { copy = race.fork(); }
-            ticks += 1;
+            let position = race.field.solvers[player].borrow().pos;
+            let soon = !late.is_empty() && !copied_late && position + TICK_REACH >= last_third;
+            if soon || since_copy >= LATE_COPY_INTERVAL
+                || (since_copy >= COPY_INTERVAL && race.field.can_activate(position)) {
+                copy = race.fork();
+                copied_late |= soon;
+                since_copy = 0;
+            }
+            since_copy += 1;
             shared.with_skills(|| race.tick());
-            for index in race.field.take_activated() {
+            let mut leaving = race.field.take_activated();
+            if !late.is_empty() && race.field.solvers[player].borrow().late_stats_told_apart() {
+                late.clear();
+                leaving.extend(members.iter().filter(|member| member.followed.is_some()).map(|member| member.index));
+                leaving.sort_unstable();
+                leaving.dedup();
+            }
+            for index in leaving {
                 let at = members.iter().position(|member| member.index == index).expect("it still waits");
                 let member = members.swap_remove(at);
                 // The skills as they were at the copy, like the rest of it.
@@ -122,7 +161,12 @@ impl Family {
                 let mut own = copy.fork();
                 own.field.watch(Vec::new());
                 own.set_unique_ids(player, member.unique_ids.clone());
-                own.field.solvers[player].borrow_mut().restore_pending(&member.order, extras);
+                {
+                    let mut runner = own.field.solvers[player].borrow_mut();
+                    if let Some(at) = member.followed { runner.take_late_stats(member.late, at); }
+                    runner.follow_late_stats(&[]);
+                    runner.restore_pending(&member.order, extras);
+                }
                 own.field.renew_priorities();
                 let mut outcome = variants[index].race.finish(own);
                 member.rename(&mut outcome, player, &spent);
@@ -205,5 +249,80 @@ impl Race {
         for delay in &self.start_delays { state.number(delay.unwrap_or(-1.)); }
         for ranks in &self.parameter_orders { for &rank in ranks { state.count(rank); } }
         state
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The example race with these skills, speed and stamina for its first runner.
+    fn race(skills: &[&str], speed: f64, stamina: f64, gates: bool) -> PreparedRace {
+        let mut request = json::parse(include_str!("../examples/v77-race.jsonl")).unwrap();
+        let Value::Object(root) = &mut request else { panic!() };
+        root.insert("playerHorseIndex".into(), json::num(0.));
+        // Decoding the whole table takes longer than the race.
+        root.remove("dataSignature");
+        let Some(Value::Object(table)) = root.get_mut("skillData") else { panic!() };
+        table.retain(|id, _| skills.contains(&id.as_str()));
+        let Some(Value::Array(horses)) = root.get_mut("horses") else { panic!() };
+        for (i, horse) in horses.iter_mut().enumerate() {
+            let Value::Object(horse) = horse else { panic!() };
+            if gates { horse.insert("gateIndex".into(), json::num(((i * 4 + 5) % 9) as f64)); }
+            if i > 0 { continue; }
+            horse.insert("speed".into(), json::num(speed));
+            horse.insert("stamina".into(), json::num(stamina));
+            horse.insert("skills".into(), Value::Array(skills.iter().map(|id| json::num(id.parse().unwrap())).collect()));
+        }
+        PreparedRace::new(&json::to_string(&request)).unwrap()
+    }
+
+    /// Start families of these races with one seed.
+    fn families(variants: &[(&[&str], f64, f64)], own: &[&str]) -> Vec<Vec<usize>> {
+        let mut families = Vec::new();
+        for (index, (skills, speed, stamina)) in variants.iter().enumerate() {
+            let extra = skills.iter().filter(|id| !own.contains(id)).map(|id| id.to_string()).collect();
+            let race = race(skills, *speed, *stamina, false).start(5).unwrap();
+            assert!(join(&mut families, race, index, &extra).is_ok());
+        }
+        families.iter().map(|family| family.members.iter().map(|member| member.index).collect()).collect()
+    }
+
+    #[test]
+    fn shared_races_have_the_outcomes_of_single_ones() {
+        // Final straight, corner, two stats at the start, recovery, a random place, none.
+        let sets: [&[&str]; 9] = [&["200331"], &["200331", "100031"], &["200331", "200361"], &["200331", "200151"],
+            &["200331", "200011"], &["200331", "200011", "200361"], &["200331", "200451"], &["200331", "200341"], &["200331"]];
+        let stats = [(1000., 1000.), (1100., 1000.), (1000., 700.), (900., 1300.)];
+        for (gates, seed) in [(false, 12345), (true, 1)] {
+            let mut races = Vec::new();
+            let mut extra: Vec<BTreeSet<String>> = Vec::new();
+            for (k, set) in sets.iter().enumerate() {
+                for &(speed, stamina) in &stats[..if k % 4 == 0 { 4 } else { 1 }] {
+                    races.push(race(set, speed, stamina, gates));
+                    extra.push(set[1..].iter().map(|id| id.to_string()).collect());
+                }
+            }
+            let single: Vec<_> = races.iter_mut().map(|race| race.outcome(seed)).collect();
+            let mut variants: Vec<_> = races.iter_mut().zip(&extra)
+                .map(|(race, extra_skills)| Variant { race, extra_skills }).collect();
+            assert_eq!(run_variants(&mut variants, seed), single);
+        }
+    }
+
+    #[test]
+    fn races_share_a_beginning_if_only_late_stats_or_waiting_skills_differ() {
+        let own: &[&str] = &["200361"];
+        assert_eq!(families(&[(own, 1000., 1000.), (own, 1200., 800.), (&["200361", "100031"], 1000., 1000.)], own), [vec![0, 1, 2]]);
+        // One that raises a stat at the start changes the race from there on,
+        // but not the one of another skill that raises it the same way.
+        let (right_handed, firm) = ("200011", "200151");
+        assert_eq!(families(&[(own, 1000., 1000.), (&["200361", right_handed], 1000., 1000.)], own), [vec![0], vec![1]]);
+        let effects = |id: &str| {
+            let table = json::parse(include_str!("../examples/v77-race.jsonl")).unwrap();
+            json::to_string(table.get("skillData").unwrap().get(id).unwrap().get("alternatives").unwrap().as_array().unwrap()[0].get("effects").unwrap())
+        };
+        let together = families(&[(&["200361", right_handed], 1000., 1000.), (&["200361", firm], 1000., 1000.)], own).len() == 1;
+        assert_eq!(together, effects(right_handed) == effects(firm));
     }
 }

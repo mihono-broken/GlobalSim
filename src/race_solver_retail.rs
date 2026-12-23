@@ -997,6 +997,7 @@ impl RaceSolver {
         if self.phase < 2 {
             return;
         }
+        self.late_stats_read.set(true);
         let mut spurt = std::mem::take(&mut self.retail.as_mut().unwrap().spurt);
         let active = spurt.update(self.pos as f32, || {
             // Stats are sampled when the plan is recalculated. Computing this
@@ -1197,6 +1198,7 @@ impl RaceSolver {
             self.retail_target_modifiers.remove(1);
         }
         let (section_index, target_phase) = self.retail.as_mut().unwrap().sections.indices(self.pos as f32);
+        if target_phase == 2 { self.late_stats_read.set(true); }
         let base = if self.is_last_spurt {
             self.last_spurt_speed
         } else {

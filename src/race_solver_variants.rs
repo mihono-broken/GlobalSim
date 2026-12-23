@@ -22,6 +22,19 @@ impl StartState {
     }
 }
 
+/// Speed, stamina and what follows from them. Nothing in a race asks for these
+/// before its last third, unless a skill does.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct LateStats {
+    speed: f64,
+    stamina: f64,
+    raw_stamina: f64,
+    base_target_speed: f64,
+    last_spurt_speed: f64,
+    /// HP at the start, and its maximum.
+    pub hp: (f64, f64),
+}
+
 /// A trigger of a skill that the running race leaves out.
 #[derive(Clone)]
 pub(crate) struct Probe {
@@ -45,6 +58,30 @@ impl RaceSolver {
         self.pending_skills.iter().flat_map(|sk| &sk.effects).any(|e| e.additional_activate != 0
             || matches!(e.effect_type, SkillType::ActivateRandomSkill | SkillType::ActivateRandomGold))
             || !self.running_skills.is_empty()
+    }
+
+    pub(crate) fn late_stats(&self) -> LateStats {
+        let h = &self.horse;
+        LateStats { speed: h.speed, stamina: h.stamina, raw_stamina: h.raw_stamina,
+            base_target_speed: self.base_target_speed[2], last_spurt_speed: self.last_spurt_speed, hp: self.hp.amounts() }
+    }
+
+    /// Follow the HP of the others, and note when one of these stats matters.
+    pub(crate) fn follow_late_stats(&mut self, others: &[LateStats]) {
+        self.hp.follow(others.iter().map(|stats| stats.hp).collect());
+        self.late_stats_read.set(false);
+    }
+
+    pub(crate) fn late_stats_told_apart(&self) -> bool { self.late_stats_read.get() || self.hp.told_apart() }
+
+    /// Go on with the stats of the other at this place.
+    pub(crate) fn take_late_stats(&mut self, stats: LateStats, at: usize) {
+        self.horse.speed = stats.speed;
+        self.horse.stamina = stats.stamina;
+        self.horse.raw_stamina = stats.raw_stamina;
+        self.base_target_speed[2] = stats.base_target_speed;
+        self.last_spurt_speed = stats.last_spurt_speed;
+        self.hp.take_other(at);
     }
 
     /// The skills of `extra` that activated at the start and have no part in the
@@ -75,13 +112,13 @@ impl RaceSolver {
             None => state.text(id),
         };
         let h = &self.horse;
-        for value in [h.speed, h.stamina, h.power, h.guts, h.wisdom, h.raw_stamina, h.raw_power,
+        for value in [h.power, h.guts, h.wisdom, h.raw_power,
             h.strategy as i32 as f64, self.lane, self.pos, self.start_delay, self.kakari_start, self.min_speed,
-            self.target_speed, self.current_speed, self.last_spurt_speed, self.modifiers_kakari_chance,
+            self.target_speed, self.current_speed, self.modifiers_kakari_chance,
             self.modifiers_special_skill_duration_scaling, self.random_any_request, self.random_gold_request,
-            self.hp.hp_value().unwrap_or(-1.0), self.gate_roll as f64, self.random_lot as f64,
+            self.gate_roll as f64, self.random_lot as f64,
             self.late_corner_overtakes as f64, self.activate_count_heal as f64, self.activate_count_last_frame as f64]
-            .into_iter().chain(self.base_target_speed).chain(self.activate_count.map(f64::from))
+            .into_iter().chain([self.base_target_speed[0], self.base_target_speed[1]]).chain(self.activate_count.map(f64::from))
             .chain([self.modifiers_target_speed, self.modifiers_current_speed, self.modifiers_accel]
                 .into_iter().flat_map(|sum| [sum.acc, sum.err]))
         { state.number(value); }

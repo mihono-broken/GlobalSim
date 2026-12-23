@@ -57,6 +57,39 @@ consumes the result and replaces supplied metadata and packet buffers with a
 one preparation per worker thread. Skill definitions are scoped to each run, so
 independent handles can use different tables concurrently.
 
+### Results without a replay
+
+`PreparedRace::outcome(seed)` returns a `RaceOutcome` with the fields of `results`
+and `skillEvents` as Rust values. It records no frames and builds no JSON. Each
+skill event also has the runner's position in the replay frame of its start.
+
+### Races that differ in one runner's skills, speed or stamina
+
+`run_variants` runs several such races with one seed and returns the same outcomes
+as `outcome` does for each. The requests must be equal apart from the skills,
+speed and stamina of the runner that `playerHorseIndex` names. `extra_skills` lists
+those that not all of the races have.
+
+```rust
+use std::collections::BTreeSet;
+use globalsim::{run_variants, PreparedRace, Variant};
+
+let mut without = PreparedRace::new(&request)?;
+let mut with = PreparedRace::new(&request_with_200331)?;
+let (none, one) = (BTreeSet::new(), BTreeSet::from(["200331".to_string()]));
+let outcomes = run_variants(&mut [
+    Variant { race: &mut without, extra_skills: &none },
+    Variant { race: &mut with, extra_skills: &one },
+], 100003);
+```
+
+Races that start in the same state run once until something tells them apart. That
+is the tick in which an extra skill would activate, or in which speed or HP first
+matters. From a copy of the race shortly before it, the race takes its own course.
+The start state includes the shared random stream, so a skill with a random trigger
+or a Wit check shares only with races that draw as many numbers. Races whose
+skills keep state between checks, or choose among the pending skills, run alone.
+
 When preparing many different rosters, reuse a `RacePreparer` on each worker
 thread:
 

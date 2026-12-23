@@ -630,7 +630,7 @@ fn hp_condition_percent(s: &RaceSolver) -> f64 {
         // Store the HP ratio as a float, but retain the wider percentage
         // product until integer truncation. A ratio of 0.71_f32 is just
         // below 71%; rounding the product to float would delay <=70 triggers.
-        crate::hp_policy::HpPolicy::Game(hp) => (((hp.hp as f32 / hp.max_hp as f32) as f64 * 100.) as i32) as f64,
+        crate::hp_policy::HpPolicy::Game(hp) => { hp.note_read(); (((hp.hp as f32 / hp.max_hp as f32) as f64 * 100.) as i32) as f64 }
         _ => 100.,
     }
 }

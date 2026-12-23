@@ -11,7 +11,7 @@
 use crate::course_data::{phase_start, CourseData};
 use crate::horse_types::HorseParameters;
 use crate::random_gen::Rule30CARng;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use crate::retail_physics::{Parameters as RetailParameters, HpState as RetailHpFlags};
 use crate::retail_random::RetailRandom;
@@ -49,6 +49,8 @@ pub struct GameHpState {
     subpar_accept_chance: i64,
     retail: Option<RetailHpConfig>,
     pub last_retail_spurt_plan: Option<RetailSpurtPlan>,
+    /// Not in an ordinary race.
+    others: Option<OtherHp>,
 }
 
 #[cfg(test)]
@@ -169,7 +171,34 @@ struct RetailHpConfig {
     wisdom: f32,
 }
 
+/// The HP of the same runner with other stamina. See `variants.rs`.
+#[derive(Clone)]
+struct OtherHp {
+    hp: Vec<(f64, f64)>,
+    told_apart: Cell<bool>,
+}
+
 impl GameHpState {
+    /// Called wherever the amount matters, and not only whether any is left.
+    #[inline]
+    pub(crate) fn note_read(&self) {
+        if let Some(others) = &self.others { others.told_apart.set(true); }
+    }
+
+    /// Change the HP and all others in the same way.
+    #[inline]
+    fn change(&mut self, amount: impl Fn(f64, f64) -> f64) {
+        self.hp = amount(self.hp, self.max_hp);
+        if let Some(others) = &mut self.others {
+            let mut left = self.hp > 0.;
+            for (hp, max) in &mut others.hp {
+                *hp = amount(*hp, *max);
+                left &= *hp > 0.;
+            }
+            if !left { others.told_apart.set(true); }
+        }
+    }
+
     pub fn new(course: &CourseData, ground: i32, rng: Rule30CARng) -> Self {
         GameHpState {
             distance: course.distance,
@@ -186,6 +215,7 @@ impl GameHpState {
             subpar_accept_chance: 0,
             retail: None,
             last_retail_spurt_plan: None,
+            others: None,
         }
     }
 
@@ -248,7 +278,7 @@ impl GameHpState {
         if self.hp <= 0. { return; }
         if self.retail.is_some() {
             let cost=(self.hp_per_second(ctx,ctx.current_speed) as f32)*(dt as f32);
-            self.hp=((self.hp as f32-cost).max(0.)) as f64;
+            self.change(|hp, _| ((hp as f32-cost).max(0.)) as f64);
             return;
         }
         // _ConsumeHp (0x3421fb0) clamps at zero, without accumulating debt.
@@ -260,6 +290,7 @@ impl GameHpState {
     }
 
     pub fn hp_ratio_remaining(&self) -> f64 {
+        self.note_read();
         (self.hp / self.max_hp).max(0.0)
     }
 
@@ -273,9 +304,9 @@ impl GameHpState {
     }
 
     pub fn spend(&mut self, amount: f64) {
-        self.hp=if self.retail.is_some() {
-            (self.hp as f32-amount as f32).max(0.).min(self.max_hp as f32) as f64
-        } else {(self.hp-amount).max(0.).min(self.max_hp)};
+        if self.retail.is_some() {
+            self.change(|hp, max| (hp as f32-amount as f32).max(0.).min(max as f32) as f64);
+        } else {self.hp=(self.hp-amount).max(0.).min(self.max_hp);}
     }
 
     pub fn tick_start_dash(&mut self, ctx: HpTickCtx, dt:f32) {
@@ -283,7 +314,7 @@ impl GameHpState {
         let rate=retail.parameters.hp_state_rate(RetailHpFlags{rushing:ctx.is_kakari,competing:ctx.is_compete_top,
             runaway:ctx.is_runaway,pace_down:ctx.is_pace_down,downhill:ctx.is_downhill_mode});
         let drain=(20.*rate as f64*self.ground_modifier) as f32;
-        self.hp=(self.hp as f32-drain*dt).max(0.) as f64;
+        self.change(|hp, _| (hp as f32-drain*dt).max(0.) as f64);
     }
 
     /// Returns (transition_pos, speed). `pos` is the live solver's current
@@ -292,6 +323,7 @@ impl GameHpState {
     /// kakari), matching the Python port's `_LastLegState` literal exactly.
     pub fn get_last_spurt_pair(&mut self, pos: f64, max_speed: f64, base_target_speed2: f64) -> (f64, f64) {
         let lastleg = HpTickCtx { is_pace_down: false, is_downhill_mode: false, is_kakari: false, phase: 2, current_speed: 0.0, is_compete_top:false, is_runaway:false };
+        self.note_read();
         if let Some(retail)=&self.retail {
             let input=retail_spurt::Input {distance:self.distance as f32,position:pos as f32,hp:self.hp as f32,
                 max_speed:max_speed as f32,base_speed:base_target_speed2 as f32,wisdom:retail.wisdom};
@@ -345,6 +377,29 @@ pub enum HpPolicy {
 }
 
 impl HpPolicy {
+    /// Follow these other amounts of HP and maxima through the same costs.
+    pub(crate) fn follow(&mut self, others: Vec<(f64, f64)>) {
+        if let HpPolicy::Game(hp) = self { hp.others = (!others.is_empty()).then(|| OtherHp { hp: others, told_apart: Cell::new(false) }); }
+    }
+
+    /// Whether something has asked for more than whether HP is left, or it is
+    /// not left with one of the amounts.
+    pub(crate) fn told_apart(&self) -> bool {
+        matches!(self, HpPolicy::Game(GameHpState { others: Some(others), .. }) if others.told_apart.get())
+    }
+
+    /// Go on with one of the other amounts.
+    pub(crate) fn take_other(&mut self, at: usize) {
+        if let HpPolicy::Game(hp) = self {
+            if let Some(others) = hp.others.take() { (hp.hp, hp.max_hp) = others.hp[at]; }
+        }
+    }
+
+    /// HP and its maximum.
+    pub(crate) fn amounts(&self) -> (f64, f64) {
+        match self { HpPolicy::Noop => (0., 0.), HpPolicy::Game(hp) => (hp.hp, hp.max_hp) }
+    }
+
     /// Draw from another race's random numbers.
     pub(crate) fn rebind(&mut self, random: &Rc<RefCell<RetailRandom>>) {
         if let HpPolicy::Game(GameHpState { retail: Some(retail), .. }) = self { retail.random = random.clone(); }
@@ -399,7 +454,7 @@ impl HpPolicy {
     pub fn hp_value(&self) -> Option<f64> {
         match self {
             HpPolicy::Noop => None,
-            HpPolicy::Game(g) => Some(g.hp),
+            HpPolicy::Game(g) => { g.note_read(); Some(g.hp) }
         }
     }
 }

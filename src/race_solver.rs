@@ -29,7 +29,7 @@ use crate::region::Region;
 mod retail_impl;
 #[path = "race_solver_variants.rs"]
 mod variants;
-pub(crate) use variants::{Probe, StartState};
+pub(crate) use variants::{LateStats, Probe, StartState};
 pub(crate) use retail_impl::{RetailRuntimeConfig, RetailRuntimeState};
 
 // Extracted Global RaceParamDefine: LaneGap and solver.lane both use
@@ -682,6 +682,8 @@ pub struct RaceSolver {
     // Rarely read during a tick.
     modifier_token_counter: u64,
     pub race_context: RaceContext,
+    /// Speed has mattered, which it does from the last third on. See `variants.rs`.
+    pub(crate) late_stats_read: Cell<bool>,
     pub pacer: Option<Box<RaceSolver>>,
     pub rng: Rule30CARng,
     pub gate_index: i32,
@@ -797,6 +799,7 @@ enum PosKeepMode {
 impl RaceSolver {
     fn add_stat_modifier(&mut self, index: usize, modifier: f64) {
         let retail = self.retail_initializing || self.retail.is_some();
+        self.late_stats_read.set(true);
         let field = match index {
             0 => &mut self.horse.speed, 1 => &mut self.horse.stamina,
             2 => &mut self.horse.power, 3 => &mut self.horse.guts,
@@ -891,6 +894,7 @@ impl RaceSolver {
             field_index: None,
             initial_ability_activations: Vec::new(),
             race_context: Default::default(),
+            late_stats_read: Cell::new(false),
 
             pending_skills: skills,
             skill_scan: SkillScanIndex::default(),
@@ -1436,6 +1440,7 @@ impl RaceSolver {
     }
 
     fn refresh_stat_effects(&mut self) {
+        self.late_stats_read.set(true);
         self.min_speed = 0.85 * base_speed(self.course) + (200.0 * self.horse.guts).sqrt() * 0.001;
         self.base_target_speed = [0, 1, 2].map(|p| base_target_speed(&self.horse, self.course, p));
         self.last_spurt_speed = last_spurt_speed(&self.horse, self.course);
@@ -1568,6 +1573,16 @@ impl RaceSolver {
             .into_iter().zip(near) {
             timer.set(if near { timer.get() + dt } else { 0.0 });
         }
+    }
+
+    /// Set the timers and return what they were.
+    #[cfg(test)]
+    pub(crate) fn set_near_lane_timers(&self, values: [f64; 3]) -> [f64; 3] {
+        let before = self.near_lane_timers();
+        self.infront_near_lane_timer.set(values[0]);
+        self.behind_near_lane_timer.set(values[1]);
+        self.behind_near_lane_set1_timer.set(values[2]);
+        before
     }
 
     #[cfg(test)]
@@ -2636,7 +2651,7 @@ impl RaceSolver {
         let mut selected_targets = vec![None; effects.len()];
 
         // Freeze activation context before a sibling effect can recover HP.
-        let remaining_hp = self.hp.hp_value();
+        let remaining_hp = if effects.iter().any(|e| matches!(e.duration_usage, 3 | 7)) { self.hp.hp_value() } else { None };
         // External effects already carry the caster's frozen duration. Avoid
         // querying a currently borrowed caster while applying to its receiver.
         let leader_gap = if duration_override.is_none() {
@@ -2811,6 +2826,7 @@ impl RaceSolver {
                         // Modifier 12 is folded during the runner update,
                         // after all skills, not while evaluating conditions.
                         if let HpPolicy::Game(hp) = &self.hp {
+                            hp.note_read();
                             retail.pending_hp += (hp.max_hp as f32) * (modifier as f32);
                         }
                     } else {
@@ -3249,6 +3265,7 @@ impl RaceSolver {
         if retail_partner {
             match &self.hp {
                 HpPolicy::Game(hp) => {
+                    hp.note_read();
                     if cfg!(feature = "experimental-duel-hp") {
                         (hp.hp as f32 * 100.0_f32) / (hp.max_hp as f32) < 5.0_f32
                     } else {
