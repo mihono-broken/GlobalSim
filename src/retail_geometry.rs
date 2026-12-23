@@ -84,6 +84,17 @@ fn quaternion_lerp(a: Quaternion, mut b: Quaternion, t: f32) -> Quaternion {
     }
     q
 }
+/// [`quaternion_multiply`] for the two rotations that courses have. Terms with
+/// a zero factor only affect the sign of a zero, which no distance depends on.
+#[inline]
+fn turn(q: Quaternion, fix: Quaternion) -> Quaternion {
+    let [x, y, z, w] = q;
+    match fix {
+        [0., 0., 0., 1.] => q,
+        [0., 1., 0., c] => [x * c - z, w + y * c, z * c + x, w * c - y],
+        _ => quaternion_multiply(q, fix),
+    }
+}
 fn quaternion_multiply(a: Quaternion, b: Quaternion) -> Quaternion {
     let [ax, ay, az, aw] = a;
     let [bx, by, bz, bw] = b;
@@ -467,7 +478,7 @@ impl CourseGeometry {
         // The last sample retains its raw rotation, without normalization.
         // Coordinate interpolation still runs, including its signed-zero rules.
         let (x, z, q) = segments[i].interpolate(t, i == 1000);
-        let [qx, qy, qz, qw] = quaternion_multiply(q, self.rotation_fix);
+        let [qx, qy, qz, qw] = turn(q, self.rotation_fix);
         // v12: Quaternion * Vector3(lane * 11.25, 0, 0) with the backend's
         // rounding points: the float locals (num2..num11 = q * 2q products)
         // are rounded, the component expression is evaluated once at double
@@ -501,7 +512,8 @@ impl CourseGeometry {
         mut movement: f32,
         previous_world: [f32; 2],
     ) -> Result<(f32, [f32; 2]), &'static str> {
-        if !movement.is_finite() || movement < 0. || previous_world.iter().any(|x| !x.is_finite()) {
+        // Any of the three that is not finite makes the sum so.
+        if !(movement >= 0. && (movement + previous_world[0].abs() + previous_world[1].abs()).is_finite()) {
             return Err("Invalid course geometry movement");
         }
         if !lane.is_finite() { return Err(OUTSIDE); }

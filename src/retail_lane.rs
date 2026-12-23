@@ -128,6 +128,8 @@ pub struct TargetState {
     front_cache: Option<(Row, f32, f32, Option<usize>)>,
     /// `visible` as bits of field indices, if it came from [`Self::collect_rows`].
     visible_bits: Option<u32>,
+    /// `targets` in the same way, from [`Self::update_from_rows`].
+    pub(crate) target_bits: Option<u32>,
 }
 
 /// The whole field, including the owner. `observed` is from before any runner
@@ -319,6 +321,7 @@ impl TargetState {
         let live = peers.live;
         let cached = peers.observed.unwrap_or(&self.cached);
         assert_eq!(live.len(), cached.len());
+        self.target_bits = None;
         let front = self.cached_front(c, p)
             .unwrap_or_else(|| front_index_iter(c.owner.point, cached.iter().map(|r| r.point), p.block));
         let eligible = |i: usize| {
@@ -381,23 +384,24 @@ impl TargetState {
         };
         // `is_target_with_block_check` for everyone. A peer's blocker is any
         // runner in front of it, and the owner still stands where it was seen.
-        let (position, speed, target) = (Four::splat(owner.position), Four::splat(c.owner.speed), Four::splat(c.owner.target));
-        let (one, twenty, zero, fifteen) = (Four::splat(1.), Four::splat(20.), Four::splat(0.), Four::splat(15.));
-        let (mut reached, mut slower, mut slower_target) = (0, 0, 0);
-        let mut k = 0;
-        while k < observed.n {
+        let (position, speed) = (Four::splat(owner.position), Four::splat(c.owner.speed));
+        let (one, twenty, zero) = (Four::splat(1.), Four::splat(20.), Four::splat(0.));
+        let faster = observed.find(|k| {
             let gap = Four::load(&observed.position, k).sub(position);
-            let speed_gap = speed.sub(Four::load(&observed.speed, k));
-            reached |= one.le(gap).and(gap.le(twenty)).and(zero.lt(speed_gap))
-                .and(gap.div(speed_gap).le(fifteen)).bits() << k;
-            slower |= Four::load(&live.speed, k).lt(target).bits() << k;
-            slower_target |= Four::load(&live.target, k).lt(target).bits() << k;
-            k += 4;
+            one.le(gap).and(gap.le(twenty)).and(zero.lt(speed.sub(Four::load(&observed.speed, k))))
+        });
+        // Nobody else can stay a target or become one.
+        let asked = visible | self.targets.iter().fold(0, |bits, &i| bits | 1 << in_field(i, at));
+        let mut eligible = 0;
+        for j in ones(faster & asked) {
+            let (gap, speed_gap) = (observed.position[j] - owner.position, c.owner.speed - observed.speed[j]);
+            if gap / speed_gap > 15. { continue; }
+            let pace = if blocked >> j & 1 == 1 { live.speed[j] } else { live.target[j] };
+            eligible |= u32::from(pace < c.owner.target) << j;
         }
-        let mut eligible = reached & (slower & blocked | slower_target & !blocked);
         if let Some(front) = front {
-            let bit = 1 << in_field(front, at);
-            eligible = eligible & !bit | slower & bit;
+            let j = in_field(front, at);
+            eligible = eligible & !(1 << j) | u32::from(live.speed[j] < c.owner.target) << j;
         }
         let mut kept = 0;
         self.targets.retain(|&i| {
@@ -411,9 +415,10 @@ impl TargetState {
         if let Some(front) = front {
             if (kept | new) >> in_field(front, at) & 1 == 0 { self.targets.push(front); }
         }
+        self.target_bits = Some(kept | new | front.map_or(0, |front| 1 << in_field(front, at)));
         self.finish_update(c, dt, p);
         #[cfg(test)] {
-            single.visible_bits = self.visible_bits;
+            single.target_bits = self.target_bits;
             assert_eq!(format!("{single:?}"), format!("{self:?}"));
         }
     }

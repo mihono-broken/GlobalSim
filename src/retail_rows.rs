@@ -39,7 +39,24 @@ impl Rows {
     pub fn point(&self, i: usize) -> Row { Row { position: self.position[i], lane: self.lane[i] } }
 
     pub fn finite(&self) -> bool {
-        self.position[..self.n].iter().all(|v| v.is_finite()) && self.lane[..self.n].iter().all(|v| v.is_finite())
+        let limit = Four::splat(f32::INFINITY);
+        let found = self.find(|k| Four::load(&self.position, k).abs().lt(limit)
+            .and(Four::load(&self.lane, k).abs().lt(limit)));
+        found.count_ones() as usize == self.n
+    }
+
+    /// Whether `resolve_overlaps_with_order` has nothing to move apart. False
+    /// also if it takes that function to tell.
+    pub fn no_overlaps(&self) -> bool {
+        // Up to 16 runners in the first course width stay in their order.
+        if self.n > 16 { return false; }
+        let (one, distance, width) = (Four::splat(1.), Four::splat(0.4), Four::splat((0.4_f64 / 18.) as f32));
+        let first = self.find(|k| Four::load(&self.lane, k).abs().lt(one));
+        let overlaps = self.find(|k| {
+            let gap = |values: &[f32; CAPACITY]| Four::load(values, k + 1).sub(Four::load(values, k)).abs();
+            gap(&self.position).lt(distance).and(gap(&self.lane).lt(width))
+        });
+        first.count_ones() as usize == self.n && overlaps == 0
     }
 
     /// One bit for each runner that passes `test`, which gets the place of

@@ -7,13 +7,23 @@ use crate::retail_random::RandomSource;
 #[derive(Clone, Default)]
 pub struct SlopeState {
     next_event: usize,
+    /// Where the next event is, or before the first update zero.
+    next_start: f32,
     end: f32,
     pub region: Option<usize>,
     pub value: f32,
 }
 
 impl SlopeState {
+    #[inline]
     pub fn update(&mut self, position: f32, slopes: &[crate::course_data::Slope]) {
+        // Between two events only a region that ends can change something.
+        if position < self.next_start && !(self.region.is_some() && position > self.end) { return; }
+        self.advance(position, slopes);
+        self.next_start = slopes.get(self.next_event).map_or(f32::INFINITY, |event| event.start as f32);
+    }
+
+    fn advance(&mut self, position: f32, slopes: &[crate::course_data::Slope]) {
         while let Some(event) = slopes.get(self.next_event) {
             if position < event.start as f32 { break; }
             self.next_event += 1;

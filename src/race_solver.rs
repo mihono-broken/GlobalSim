@@ -1521,7 +1521,7 @@ impl RaceSolver {
         }
     }
 
-    fn update_near_lane_timers(&mut self, dt: f64, field: Option<&RaceField>) {
+    pub(crate) fn update_near_lane_timers(&self, dt: f64, field: Option<&RaceField>) {
         let field = match field {
             Some(f) => f,
             None => {
@@ -1561,24 +1561,18 @@ impl RaceSolver {
         self.behind_near_lane_set1_timer.set(if near_set1 { self.behind_near_lane_set1_timer.get() + dt } else { 0.0 });
     }
 
-    /// [`Self::update_near_lane_timers`] with the positions and lanes of the
-    /// runners ahead and behind in rank, or `None` if this runner's rank changed.
-    pub(crate) fn update_retail_near_lane_timers(&mut self, dt: f64,
-        neighbors: Option<(Option<(f32, f32)>, Option<(f32, f32)>)>) {
-        let Some((ahead, behind)) = neighbors else {
-            self.infront_near_lane_timer.set(0.0);
-            self.behind_near_lane_timer.set(0.0);
-            self.behind_near_lane_set1_timer.set(0.0);
-            return;
-        };
-        let (pos, lane) = (self.pos, self.lane as f32);
-        let count = |timer: &Cell<f64>, near: bool| timer.set(if near { timer.get() + dt } else { 0.0 });
-        // A runner that was behind in rank can be ahead by now, which counts as no gap.
-        let near = |gap: f64, lane_gap: f32, limit: f64, side: f32| gap.max(0.0) <= limit && lane_gap.abs() <= side;
-        count(&self.infront_near_lane_timer, ahead.is_some_and(|(p, l)| near(p as f64 - pos, l - lane, 2.5, 0.0556)));
-        count(&self.behind_near_lane_timer, behind.is_some_and(|(p, l)| near(pos - p as f64, lane - l, 2.5, 0.0556)));
-        // Global Skill.BehindNearParamArray[0], distinct from the narrow timer.
-        count(&self.behind_near_lane_set1_timer, behind.is_some_and(|(p, l)| near(pos - p as f64, lane - l, 5.0, 0.15)));
+    /// [`Self::update_near_lane_timers`] with its three conditions.
+    #[inline]
+    pub(crate) fn update_retail_near_lane_timers(&self, dt: f64, near: [bool; 3]) {
+        for (timer, near) in [&self.infront_near_lane_timer, &self.behind_near_lane_timer, &self.behind_near_lane_set1_timer]
+            .into_iter().zip(near) {
+            timer.set(if near { timer.get() + dt } else { 0.0 });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn near_lane_timers(&self) -> [f64; 3] {
+        [self.infront_near_lane_timer.get(), self.behind_near_lane_timer.get(), self.behind_near_lane_set1_timer.get()]
     }
 
     fn update_kakari(&mut self) {
@@ -2241,18 +2235,23 @@ impl RaceSolver {
         }
     }
 
-    /// [`Self::process_skill_priority`] for a pass in which no detail is inside its
-    /// window and nothing waits for its turn. False if this is not such a pass.
+    /// [`Self::process_skill_priority`] for a pass in which no detail activates
+    /// and nothing waits for its turn. False if this is not such a pass.
     #[inline]
-    pub(crate) fn skip_skill_priority(&mut self, priority: i32) -> bool {
+    pub(crate) fn skip_skill_priority(&mut self, priority: i32, field: &RaceField) -> bool {
         let scan = &self.skill_scan;
         if !(self.pos >= scan.interval_start && self.pos < scan.interval_end
             && scan.pending_len == self.pending_skills.len() && scan.prerequisites.is_empty()
-            && scan.scheduled[priority as usize].visits.is_empty()
             && scan.scheduled[priority as usize].remaining == 0
             && self.unapplied_running_skills == 0 && !self.retiring_additional_skills
             && self.pending_removal.is_empty() && self.random_gold_reservations.is_empty()
             && self.random_gold_request <= 0.0 && self.random_any_request <= 0.0) { return false; }
+        for visit in &scan.scheduled[priority as usize].visits {
+            let sk = &self.pending_skills[visit.index];
+            // Asking a check with its own state twice would change it.
+            if sk.stateful_check || ((sk.prerequisite.is_none() || sk.prerequisite_satisfied)
+                && self.pending_condition_ready(sk, Some(field))) { return false; }
+        }
         if priority == 0 {
             // Every detail and then all that is left has taken its turn.
             self.additional_turn_floor = i64::MAX;

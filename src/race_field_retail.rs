@@ -37,6 +37,8 @@ struct PassingSnapshot {
     outgoing: Vec<u128>,
     incoming: Vec<u128>,
     behind: Vec<u128>,
+    /// Whether it has everyone's targets. Only movement changes them.
+    ready: bool,
 }
 
 impl PassingSnapshot {
@@ -63,6 +65,12 @@ impl PassingSnapshot {
             let target = local + usize::from(local >= owner);
             mask |= 1_u128 << target;
         }
+        self.set(owner, mask);
+    }
+
+    /// `mask` has the field indices of the owner's targets.
+    #[inline]
+    fn set(&mut self, owner: usize, mask: u128) {
         let mut changed = self.outgoing[owner] ^ mask;
         self.outgoing[owner] = mask;
         while changed != 0 {
@@ -108,7 +116,7 @@ mod tests {
     fn passing_membership_keeps_owner_exclusion_and_replacements() {
         for n in [1, 2, 9, 18, 64, 65, 128] {
             let mut snapshot = PassingSnapshot {
-                outgoing: vec![0; n], incoming: vec![0; n], behind: vec![0; n],
+                outgoing: vec![0; n], incoming: vec![0; n], behind: vec![0; n], ready: false,
             };
             let mut lists = vec![Vec::new(); n];
             for step in 0..n * 5 {
@@ -145,6 +153,7 @@ pub(super) struct TickBuffers {
     advanced: Vec<(usize, f64)>,
     positions: Vec<f32>,
     lanes: Vec<f32>,
+    near_lane: Vec<[bool; 3]>,
     blocking: Vec<retail_lane::BlockingSample>,
     overlap_order: retail_lane::OverlapOrder,
     passing: PassingSnapshot,
@@ -153,7 +162,7 @@ pub(super) struct TickBuffers {
 impl RaceField {
     pub(super) fn step_all_retail(&self, dt: f32, indices: &[usize]) {
         let mut buffers = self.retail_tick.borrow_mut();
-        let TickBuffers { before, live, roster, peers, points, advanced, positions, lanes, blocking,
+        let TickBuffers { before, live, roster, peers, points, advanced, positions, lanes, near_lane, blocking,
             overlap_order, passing } = &mut *buffers;
         let everyone = u32::MAX.checked_shr(CAPACITY as u32 - self.n.min(CAPACITY) as u32).unwrap_or(0);
         points.clear();
@@ -235,11 +244,11 @@ impl RaceField {
                 if probing && i == self.player_horse_index {
                     let before = s.activations();
                     self.probe(&s, priority, true);
-                    if !s.skip_skill_priority(priority) { s.process_skill_priority(Some(priority), Some(self)); }
+                    if !s.skip_skill_priority(priority, self) { s.process_skill_priority(Some(priority), Some(self)); }
                     if s.activations() != before { self.probe(&s, priority, false); }
                     continue;
                 }
-                if !s.skip_skill_priority(priority) { s.process_skill_priority(Some(priority), Some(self)); }
+                if !s.skip_skill_priority(priority, self) { s.process_skill_priority(Some(priority), Some(self)); }
             }
         }
         self.flush_skill_effects();
@@ -255,7 +264,9 @@ impl RaceField {
             let s = cell.borrow();
             let horse = s.retail_live_horse();
             let finished = s.pos >= s.course.distance;
-            if indexed_passing { passing.update(i, &s.retail.as_ref().unwrap().lane.targets); }
+            if indexed_passing && (cfg!(test) || !passing.ready) {
+                passing.update(i, &s.retail.as_ref().unwrap().lane.targets);
+            }
             // The lane query included finishers on both sides. Blocking
             // timers exclude finishers on the side and observe post-skill
             // coordinates, so any change invalidates the entire sample.
@@ -266,7 +277,9 @@ impl RaceField {
             finishers |= u32::from(finished) << i;
             live.set(i, horse);
         }
-        let live_fits = self.n <= CAPACITY && live.finite();
+        passing.ready = true;
+        let live_fits = self.n <= CAPACITY && (reuse_blocking || live.finite());
+        let by_rows = fits && known == everyone;
         for &i in indices {
             let (front, side) = if reuse_blocking {
                 blocking[i]
@@ -290,7 +303,7 @@ impl RaceField {
         for &i in indices {
             let (elapsed, dirty) = {
                 let mut s = self.solvers[i].borrow_mut();
-                let view = if fits && known == everyone {
+                let view = if by_rows {
                     retail_lane::Roster::Rows(retail_lane::FieldRows { owner: i, observed: before, live, blocked })
                 } else {
                     let [observed, others] = &mut *peers;
@@ -305,7 +318,16 @@ impl RaceField {
                 };
                 let elapsed = s.step_forward_retail_with_roster(dt, Some(self), Some(view));
                 if i < CAPACITY { live.set(i, s.retail_live_horse()); }
-                if indexed_passing { passing.update(i, &s.retail.as_ref().unwrap().lane.targets); }
+                if indexed_passing {
+                    let targets = &s.retail.as_ref().unwrap().lane;
+                    match targets.target_bits {
+                        Some(bits) if by_rows => {
+                            passing.set(i, bits as u128);
+                            #[cfg(test)] { let set = passing.outgoing[i]; passing.update(i, &targets.targets); assert_eq!(set, passing.outgoing[i]); }
+                        }
+                        _ => passing.update(i, &targets.targets),
+                    }
+                }
                 (elapsed, s.retail.as_ref().unwrap().live_roster_dirty)
             };
             if dirty {
@@ -334,19 +356,30 @@ impl RaceField {
                 s.overtake_target_no_order_down_time,
             ) = overtake_times;
         }
-        positions.clear();
-        lanes.clear();
-        for cell in &self.solvers {
-            let mut s = cell.borrow_mut();
-            positions.push(s.pos as f32);
-            lanes.push(s.lane as f32);
-            s.lane = s.lane as f32 as f64;
-        }
-        retail_lane::resolve_overlaps_with_order(positions, lanes, overlap_order, |i, lane, flag| {
+        let moved = |i: usize, lane: f32, flag: bool| {
             let mut s = self.solvers[i].borrow_mut();
             s.lane = lane as f64;
             s.retail.as_mut().unwrap().lane.force_check = flag;
-        });
+        };
+        positions.clear();
+        lanes.clear();
+        if by_rows {
+            // Every runner that moved has left its new place there.
+            #[cfg(test)] for (i, cell) in self.solvers.iter().enumerate() {
+                let s = cell.borrow();
+                assert_eq!((s.pos as f32, s.lane as f32), (live.position[i], live.lane[i]));
+            }
+            if live.no_overlaps() { moved(0, live.lane[0], false); }
+            else { retail_lane::resolve_overlaps_with_order(&live.position[..self.n], &mut live.lane[..self.n], overlap_order, moved); }
+        } else {
+            for cell in &self.solvers {
+                let s = cell.borrow();
+                positions.push(s.pos as f32);
+                lanes.push(s.lane as f32);
+            }
+            retail_lane::resolve_overlaps_with_order(positions, lanes, overlap_order, moved);
+        }
+        let (positions, lanes) = if by_rows { (&live.position[..self.n], &live.lane[..self.n]) } else { (&positions[..], &lanes[..]) };
         // Isolated hypothesis: commit new duel participants before evaluating
         // exits, so a same-tick join can sustain its existing partners.
         if any_straight {
@@ -363,18 +396,32 @@ impl RaceField {
             }
         }
         {
+            // Next to whom each runner is in rank: whether the one ahead is near,
+            // the one behind is near, and the one behind is in the wider corridor.
+            near_lane.clear();
+            near_lane.resize(self.n, [false; 3]);
+            for pair in self.order.borrow().windows(2) {
+                let (ahead, behind) = (pair[0], pair[1]);
+                // One that was behind in rank can be ahead by now, which counts as no gap.
+                let gap = (positions[ahead] as f64 - positions[behind] as f64).max(0.0);
+                let lane_gap = (lanes[ahead] - lanes[behind]).abs();
+                let near = gap <= 2.5 && lane_gap <= 0.0556;
+                near_lane[behind][0] = near;
+                near_lane[ahead][1] = near;
+                // Global Skill.BehindNearParamArray[0], distinct from the narrow timer.
+                near_lane[ahead][2] = gap <= 5.0 && lane_gap <= 0.15;
+            }
             let (ranks, previous) = (self.rank_of.borrow(), self.prev_rank_of.borrow());
-            let order = self.order.borrow();
-            let point = |j: usize| (positions[j], lanes[j]);
             for &(i, elapsed) in advanced.iter() {
                 if !(elapsed > 0.) { continue; }
-                let rank = ranks[i];
-                let neighbors = (rank == previous[i]).then(||
-                    ((rank > 1).then(|| point(order[rank - 2])), order.get(rank).map(|&j| point(j))));
                 let mut s = self.solvers[i].borrow_mut();
-                s.update_retail_near_lane_timers(elapsed, neighbors);
-                #[cfg(test)] assert_eq!(self.ranked_neighbors(i),
-                    ((rank > 1).then(|| order[rank - 2]), order.get(rank).copied()));
+                #[cfg(test)] let expected = {
+                    let other = s.clone();
+                    other.update_near_lane_timers(elapsed, Some(self));
+                    other.near_lane_timers()
+                };
+                s.update_retail_near_lane_timers(elapsed, if ranks[i] == previous[i] { near_lane[i] } else { [false; 3] });
+                #[cfg(test)] assert_eq!(s.near_lane_timers(), expected);
                 s.update_competition_mechanics(elapsed, Some(self));
             }
         }
