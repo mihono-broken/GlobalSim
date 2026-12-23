@@ -181,6 +181,27 @@ pub struct CourseGeometry {
     pub empty_in_move: bool,
 }
 
+const OUTSIDE: &str = "Course geometry requires finite nonnegative distance and finite lane";
+
+/// A cross-section of the course: the inner rail and the way to the outside.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Place {
+    distance: f32,
+    x: f32,
+    z: f32,
+    across: [f64; 2],
+}
+
+impl Place {
+    pub const NONE: Place = Place { distance: f32::NAN, x: 0., z: 0., across: [0.; 2] };
+
+    #[inline]
+    fn at(&self, lane: f32) -> [f32; 2] {
+        let offset = (lane * 11.25) as f64;
+        [self.x + (self.across[0] * offset) as f32, self.z + (self.across[1] * offset) as f32]
+    }
+}
+
 /// What the course's events set, from one distance until before another.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stretch {
@@ -428,14 +449,19 @@ impl CourseGeometry {
     }
 
     pub fn position(&self, distance: f32, lane: f32) -> Result<[f32; 2], &'static str> {
-        if !distance.is_finite() || distance < 0. || !lane.is_finite() {
-            return Err("Course geometry requires finite nonnegative distance and finite lane");
-        }
-        let (distance, length, segments) = if distance > self.distance {
+        if !lane.is_finite() { return Err(OUTSIDE); }
+        Ok(self.place(distance)?.at(lane))
+    }
+
+    /// The part of [`Self::position`] that does not depend on the lane.
+    #[inline]
+    pub(crate) fn place(&self, distance: f32) -> Result<Place, &'static str> {
+        if !distance.is_finite() || distance < 0. { return Err(OUTSIDE); }
+        let (within, length, segments) = if distance > self.distance {
             let a = self.overrun.as_ref().ok_or("Course geometry lacks an overrun animation")?;
             ((distance-self.distance) % a.distance, a.distance, &a.segments)
         } else { (distance, self.distance, &self.segments) };
-        let sample = ((distance as f64 / length as f64) * 1000.) as f32;
+        let sample = ((within as f64 / length as f64) * 1000.) as f32;
         let i = (sample as i32 as usize).min(1000);
         let t = sample - i as f32;
         // The last sample retains its raw rotation, without normalization.
@@ -451,14 +477,25 @@ impl CourseGeometry {
         let num2 = qy * 2.;
         let num3 = qz * 2.;
         let (num5, num6, num8, num11) = (qy * num2, qz * num3, qx * num3, qw * num2);
-        let offset = (lane * 11.25) as f64;
-        let dx = ((1. - (num5 as f64 + num6 as f64)) * offset) as f32;
-        let dz = ((num8 as f64 - num11 as f64) * offset) as f32;
-        Ok([x + dx, z + dz])
+        Ok(Place { distance, x, z,
+            across: [1. - (num5 as f64 + num6 as f64), num8 as f64 - num11 as f64] })
     }
 
     pub fn advance(
         &self,
+        distance: f32,
+        lane: f32,
+        movement: f32,
+        previous_world: [f32; 2],
+    ) -> Result<(f32, [f32; 2]), &'static str> {
+        self.advance_from(Place::NONE, distance, lane, movement, previous_world)
+    }
+
+    /// [`Self::advance`] with the [`Self::place`] of `distance`, if it is.
+    #[inline]
+    pub(crate) fn advance_from(
+        &self,
+        place: Place,
         distance: f32,
         lane: f32,
         mut movement: f32,
@@ -467,7 +504,9 @@ impl CourseGeometry {
         if !movement.is_finite() || movement < 0. || previous_world.iter().any(|x| !x.is_finite()) {
             return Err("Invalid course geometry movement");
         }
-        let current = self.position(distance, lane)?;
+        if !lane.is_finite() { return Err(OUTSIDE); }
+        let place = if place.distance == distance { place } else { self.place(distance)? };
+        let current = place.at(lane);
         let dx = current[0] - previous_world[0];
         let dz = current[1] - previous_world[1];
         // v11: the client's float32 X/Z differences and allowed movement are

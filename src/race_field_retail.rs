@@ -276,6 +276,7 @@ impl RaceField {
             }
             s.retail.as_mut().unwrap().front_blocker = front;
             s.update_retail_blocking(dt as f64, side);
+            s.find_retail_place();
         }
         advanced.clear();
         for &i in indices {

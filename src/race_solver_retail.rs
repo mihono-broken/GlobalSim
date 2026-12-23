@@ -2,7 +2,7 @@
 //! field passes and skill runtime are wired and differentially validated.
 use super::*;
 use crate::json::Value;
-use crate::retail_geometry::{CourseGeometry, Stretch};
+use crate::retail_geometry::{CourseGeometry, Place, Stretch};
 use crate::retail_initialization::HorseInitialization;
 use crate::retail_lane::{
     self, MoveContext, MoveParameters, MoveState, TargetContext, TargetState,
@@ -555,6 +555,10 @@ pub(crate) struct RetailRuntimeState {
     pub lane_max: f32,
     pub front_blocker: Option<(usize, f32)>,
     pub world: [f32; 2],
+    /// The cross-section where this tick's movement starts.
+    place: Place,
+    /// The position-keep windows have ended with the controller idle.
+    pace_over: bool,
     pub delay_remaining: f32,
     pub prepared: bool,
     pub course_events_ready: bool,
@@ -711,6 +715,8 @@ impl RaceSolver {
             lane_max,
             front_blocker: None,
             world,
+            place: Place::NONE,
+            pace_over: false,
             delay_remaining: row.start_delay,
             prepared: false,
             course_events_ready: false,
@@ -755,6 +761,19 @@ impl RaceSolver {
         retail_physics::apply_additive_modifiers(self.target_speed as f32,
             self.active_current_speed_skills.iter()
                 .filter(|s| !s.natural_deceleration).map(|s| s.modifier as f32))
+    }
+
+    /// Look up the cross-section where this tick's movement starts. Doing it for
+    /// the whole field in a row lets the processor overlap the divisions and
+    /// roots, which nothing else waits for.
+    #[inline]
+    pub(crate) fn find_retail_place(&mut self) {
+        let position = self.pos as f32;
+        let retail = self.retail.as_mut().unwrap();
+        if let Some(geometry) = &retail.config.geometry {
+            // A movement from outside the course reports the error itself.
+            retail.place = geometry.place(position).unwrap_or(Place::NONE);
+        }
     }
 
     /// The lane limit here. The geometry of the events is that of the course.
@@ -885,6 +904,12 @@ impl RaceSolver {
     }
 
     fn update_retail_pace(&mut self, dt: f32, field: Option<&RaceField>) {
+        {
+            // Nothing below can change once the idle controller has got here.
+            let retail = self.retail.as_mut().unwrap();
+            if retail.pace_over && !self.is_kakari && !retail.pace.rushing { return; }
+            retail.pace_over = false;
+        }
         let reference_strategy = self.horse.strategy;
         // Match the pace controller's temporary style while rushing.
         #[cfg(feature = "experimental-pacemaker-staging")]
@@ -912,6 +937,7 @@ impl RaceSolver {
             retail.pace.style = self.horse.strategy.base_running_style() as usize;
             self.is_pace_down = false;
             self.pos_keep_speed_coef = retail.pace.coefficient as f64;
+            retail.pace_over = true;
             return;
         }
         let rushing_mode = self.is_kakari.then_some(retail.rushing.mode);
@@ -1350,7 +1376,7 @@ impl RaceSolver {
             Some(g) => {
                 let retail = self.retail.as_mut().unwrap();
                 let (next, world) = g
-                    .advance(self.pos as f32, self.lane as f32, distance, retail.world)
+                    .advance_from(retail.place, self.pos as f32, self.lane as f32, distance, retail.world)
                     .expect("Retail solver position within verified geometry");
                 retail.world = world;
                 next

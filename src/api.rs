@@ -134,6 +134,17 @@ impl PreparedRace {
         self.run_value(seed, true).map(|value| Simulation { value })
     }
 
+    /// [`Self::run`] without replay frames. Every other field of the result is
+    /// the same, and `frames` is empty.
+    pub fn run_results_only(&mut self, seed: i64) -> Result<Simulation, String> {
+        self.run_value(seed, false).map(|mut value| {
+            if let Value::Object(map) = &mut value {
+                map.insert("frames".into(), Value::ReplayFrames(Box::default()));
+            }
+            Simulation { value }
+        })
+    }
+
     /// `run` as the worker's reply value. Without `capture_frames` the reply
     /// carries no replay frames or frame metadata; every other key is unchanged.
     pub(crate) fn run_value(&mut self, seed: i64, capture_frames: bool) -> Result<Value, String> {
