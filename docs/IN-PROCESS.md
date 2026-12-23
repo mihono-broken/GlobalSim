@@ -63,6 +63,11 @@ independent handles can use different tables concurrently.
 and `skillEvents` as Rust values. It records no frames and builds no JSON. Each
 skill event also has the runner's position in the replay frame of its start.
 
+`PreparedRace::outcomes(seeds)` gives the same for many seeds. If no runner has a
+skill and the processor has AVX2, it runs eight races at a time.
+`run_gated` does so for races that also differ in their gates and roster, without
+a new request for each. It returns None where `outcome` has to run them.
+
 ### Races that differ in one runner's skills, speed or stamina
 
 `run_variants` runs several such races with one seed and returns the same outcomes

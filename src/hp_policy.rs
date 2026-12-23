@@ -212,6 +212,12 @@ impl GameHpState {
         }
     }
 
+    /// The course's speed and the factors of the ground and guts, for `lockstep.rs`.
+    pub(crate) fn lockstep_factors(&self) -> Option<(f32, f64, f32)> {
+        if self.others.is_some() { return None; }
+        self.retail.as_ref().map(|retail| (self.base_speed as f32, self.ground_modifier, retail.guts_factor))
+    }
+
     pub fn new(course: &CourseData, ground: i32, rng: Rule30CARng) -> Self {
         GameHpState {
             distance: course.distance,

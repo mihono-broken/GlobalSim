@@ -1324,22 +1324,7 @@ impl RaceSolver {
         } else {
             let cp = self.cp_accel_token.unwrap_or(u64::MAX);
             let excluded = [cp, 4];
-            let input = Acceleration {
-                    power: self.horse.power as f32,
-                    strategy: self.horse.strategy as usize,
-                    phase: self.phase as usize,
-                    // v73: InitProperGroundType (0x3435e10) stores the integer
-                    // race_proper_ground_rate times the float32 0.0001 (cvtdq2ps, mulss),
-                    // like InitProperDistance; C, F and G are 1 ulp below the decimals.
-                    ground: [10500u32, 10000, 9000, 8000, 7000, 5000, 3000, 1000]
-                        [self.horse.surface_aptitude as usize] as f32 * 0.0001_f32,
-                    // InitProperDistance converts integer master basis points
-                    // to float, then multiplies by the float32 0.0001 constant.
-                    distance: [10000u32, 10000, 10000, 10000, 10000, 6000, 5000, 4000]
-                        [self.horse.distance_aptitude as usize] as f32 * 0.0001_f32,
-                    uphill: self.slope_per > 0.,
-                    start_dash: self.start_dash,
-                };
+            let input = self.base_acceleration_input();
             let base = self.retail.as_mut().unwrap().acceleration.base(&config.physics, input);
             config.physics.acceleration_from_base_iter(base, self.start_dash,
                 // Ordinary skill modifiers precede the duel bonus, then Conserve Power.
@@ -1423,5 +1408,153 @@ impl RaceSolver {
         }
         self.modifiers_one_frame_accel = 0.;
         dt as f64
+    }
+}
+
+/// What a runner has before the first tick of a race in which no skill can
+/// fire. See `lockstep.rs`.
+#[derive(Clone)]
+pub(crate) struct LockstepRunner {
+    pub style: usize,
+    pub position: f32,
+    pub lane: f32,
+    pub speed: f32,
+    pub target: f32,
+    pub lane_target: f32,
+    pub force_check: bool,
+    pub force_in: f32,
+    pub power: f32,
+    pub guts: f32,
+    pub wisdom: f32,
+    /// Its HP, their maximum, the course's speed, ground and guts factors.
+    pub hp: f32,
+    pub hp_max: f32,
+    pub hp_speed: f32,
+    pub hp_ground: f64,
+    pub hp_guts: f32,
+    pub base_speed: [f32; 3],
+    pub sections: [f32; 25],
+    pub spurt_speed: f32,
+    pub base_minimum: f32,
+    pub acceleration: Acceleration,
+    pub delay: f32,
+    pub rushing: RushingState,
+    pub rushing_count: i32,
+    pub slope: SlopeState,
+    pub stretch: Stretch,
+    pub world: [f32; 2],
+    /// The added acceleration when the last spurt releases conserved power,
+    /// and where that is possible first, with more than 1,200 power.
+    pub release: Option<(f64, f64)>,
+    style_aptitude: usize,
+}
+
+impl LockstepRunner {
+    /// Start where this runner of the same race does.
+    pub fn stand(&mut self, other: &RaceSolver) -> Option<()> {
+        self.position = other.pos as f32;
+        self.lane = other.lane as f32;
+        self.lane_target = other.lane_target as f32;
+        self.world = other.retail.as_ref()?.world;
+        self.force_check = other.retail.as_ref()?.lane.force_check;
+        Some(())
+    }
+
+    /// Change what depends on the seed. The random numbers are not the runner's.
+    pub fn seed(&mut self, row: &HorseInitialization) {
+        self.delay = row.start_delay;
+        self.force_in = row.force_in_move_coefficient;
+        self.sections = [0.; 25];
+        self.sections[..24].copy_from_slice(&row.section_modifiers);
+        self.target = self.base_speed[0] + self.sections[0];
+        self.rushing.restart(row.rushing_section);
+    }
+
+    /// The added speed of a spot struggle and its duration.
+    pub fn spot_struggle(&self) -> (f32, f64) {
+        (retail_spot_speed(self.guts), spot_struggle_duration(self.guts as f64, self.style_aptitude))
+    }
+}
+
+impl RaceSolver {
+    pub(crate) fn lockstep_config(&self) -> Option<Rc<RetailRuntimeConfig>> {
+        self.retail.as_ref().map(|retail| retail.config.clone())
+    }
+
+    /// None if this runner has skills, but for the built-in release of conserved
+    /// power, or if something has happened that `lockstep.rs` does not expect.
+    pub(crate) fn lockstep_runner(&self) -> Option<LockstepRunner> {
+        let retail = self.retail.as_ref()?;
+        let HpPolicy::Game(hp) = &self.hp else { return None };
+        let (hp_speed, hp_ground, hp_guts) = hp.lockstep_factors()?;
+        let guts = self.horse.guts.max(1.0) as f32;
+        let same_guts = guts as f64 == self.horse.guts.max(1.0);
+        let fresh = self.start_dash && !self.is_kakari && self.phase == 0 && !self.different_late_speed
+            && !retail.course_events_ready && retail.pace.mode.is_none() && retail.lane.targets.is_empty()
+            && retail.lane.cooldown == 0. && retail.lane.extra_outward.is_none() && !retail.finished
+            && retail.pending_hp == 0. && self.modifiers_one_frame_accel == 0. && self.lane_change_speed == 0.
+            && !self.spot_struggle_started && self.compete_fight_count == 0
+            && retail.observed_speed == self.current_speed as f32
+            && self.active_target_speed_skills.is_empty() && self.active_current_speed_skills.is_empty()
+            && self.active_accel_skills.is_empty() && self.active_lane_speed_skills.is_empty()
+            && self.active_aux_skills.is_empty();
+        if !fresh || !same_guts || self.experimental_later_stamina_mechanics { return None; }
+        let release = match &self.pending_skills[..] {
+            [] => None,
+            [skill] if skill.skill_id == "asitame" => (self.horse.raw_power > 1200.).then(|| {
+                (crate::race_solver_builder::asitame_release_modifier(self.horse.raw_power, self.horse.strategy,
+                    self.course.distance_type), skill.trigger.start)
+            }),
+            _ => return None,
+        };
+        let sections: Vec<f32> = self.section_modifier.iter().map(|&modifier| modifier as f32).collect();
+        Some(LockstepRunner {
+            style: self.horse.strategy as usize,
+            position: self.pos as f32,
+            lane: self.lane as f32,
+            speed: self.current_speed as f32,
+            target: self.target_speed as f32,
+            lane_target: self.lane_target as f32,
+            force_check: retail.lane.force_check,
+            force_in: retail.force_in_coefficient,
+            power: self.horse.power as f32,
+            guts,
+            wisdom: self.horse.wisdom as f32,
+            hp: hp.hp as f32,
+            hp_max: hp.max_hp as f32,
+            hp_speed, hp_ground, hp_guts,
+            base_speed: self.base_target_speed.map(|speed| speed as f32),
+            sections: sections.try_into().ok()?,
+            spurt_speed: self.last_spurt_speed as f32,
+            base_minimum: retail.base_minimum.1,
+            acceleration: self.base_acceleration_input(),
+            delay: retail.delay_remaining,
+            rushing: retail.rushing.clone(),
+            rushing_count: self.temptation_count,
+            slope: retail.slope.clone(),
+            stretch: retail.stretch,
+            world: retail.world,
+            release,
+            style_aptitude: self.horse.strategy_aptitude as usize,
+        })
+    }
+
+    fn base_acceleration_input(&self) -> Acceleration {
+        Acceleration {
+            power: self.horse.power as f32,
+            strategy: self.horse.strategy as usize,
+            phase: self.phase as usize,
+            // v73: InitProperGroundType (0x3435e10) stores the integer
+            // race_proper_ground_rate times the float32 0.0001 (cvtdq2ps, mulss),
+            // like InitProperDistance; C, F and G are 1 ulp below the decimals.
+            ground: [10500u32, 10000, 9000, 8000, 7000, 5000, 3000, 1000]
+                [self.horse.surface_aptitude as usize] as f32 * 0.0001_f32,
+            // InitProperDistance converts integer master basis points
+            // to float, then multiplies by the float32 0.0001 constant.
+            distance: [10000u32, 10000, 10000, 10000, 10000, 6000, 5000, 4000]
+                [self.horse.distance_aptitude as usize] as f32 * 0.0001_f32,
+            uphill: self.slope_per > 0.,
+            start_dash: self.start_dash,
+        }
     }
 }

@@ -216,6 +216,7 @@ impl Race {
             retail_runtime: self.retail_runtime,
             dt: self.dt,
             course: self.course,
+            course_id: self.course_id,
             start_delays: self.start_delays.clone(),
             parameter_orders: self.parameter_orders.clone(),
             rushing_scores: self.rushing_scores.clone(),

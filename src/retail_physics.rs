@@ -46,7 +46,7 @@ pub fn target_speed_indices(position: f32, distance: f32) -> (usize, usize) {
 pub struct SectionIndex {
     distance: f32,
     /// `starts[k - 1]` is the least position whose section is at least `k`.
-    starts: Option<[f32; 23]>,
+    pub(crate) starts: Option<[f32; 23]>,
     current: usize,
 }
 
@@ -130,21 +130,21 @@ pub fn finish_time(frame_time: f32, dt: f32, previous: f32, distance: f32, cours
 
 #[derive(Clone)]
 pub struct Parameters {
-    course: [f32; 3],
-    phase_speed: [[f32; 4]; 5],
-    phase_accel: [[f32; 4]; 5],
-    end_speed_sqrt: f32,
-    add_speed: f32,
-    minimum: [f32; 3],
-    blocking: [f32; 3],
-    spurt: [f32; 6],
-    slope: [f32; 3],
-    target_min: f32,
-    accel: [f32; 4],
-    hp_initial: f32,
-    hp_style: [f32; 5],
-    hp_rates: [f32; 8],
-    hp_drain: [f32; 5],
+    pub(crate) course: [f32; 3],
+    pub(crate) phase_speed: [[f32; 4]; 5],
+    pub(crate) phase_accel: [[f32; 4]; 5],
+    pub(crate) end_speed_sqrt: f32,
+    pub(crate) add_speed: f32,
+    pub(crate) minimum: [f32; 3],
+    pub(crate) blocking: [f32; 3],
+    pub(crate) spurt: [f32; 6],
+    pub(crate) slope: [f32; 3],
+    pub(crate) target_min: f32,
+    pub(crate) accel: [f32; 4],
+    pub(crate) hp_initial: f32,
+    pub(crate) hp_style: [f32; 5],
+    pub(crate) hp_rates: [f32; 8],
+    pub(crate) hp_drain: [f32; 5],
 }
 
 fn group<'a>(value: &'a Value, key: &str) -> Result<&'a Value, String> {
@@ -378,16 +378,7 @@ impl Parameters {
         if input.moving_lane_skill {
             speed += root(bounded_stat(input.power) * 0.0002);
         }
-        // v69: the slope correction is evaluated at double precision and rounded
-        // once to a float local before the float addition (doc 13.186).
-        let correction = (if input.slope > 0. {
-            -(input.slope as f64 * (self.slope[0] as f64 / bounded_stat(input.power) as f64))
-        } else if input.slope < 0. && input.downhill {
-            self.slope[1] as f64 + input.slope.abs() as f64 / self.slope[2] as f64
-        } else {
-            0.
-        }) as f32;
-        speed += correction;
+        speed += self.slope_correction(input.slope, input.power, input.downhill);
         // v69: the Spot Struggle modifier is summed after the skill modifiers and
         // the lane-move skill term, not in activation order (doc 13.186).
         // v77: and after the slope correction, next to the other server-only
@@ -399,6 +390,19 @@ impl Parameters {
             speed = input.minimum;
         }
         speed.min(30.).max(self.target_min)
+    }
+
+    /// What a slope adds to the target speed.
+    pub(crate) fn slope_correction(&self, slope: f32, power: f32, downhill: bool) -> f32 {
+        // v69: the slope correction is evaluated at double precision and rounded
+        // once to a float local before the float addition (doc 13.186).
+        (if slope > 0. {
+            -(slope as f64 * (self.slope[0] as f64 / bounded_stat(power) as f64))
+        } else if slope < 0. && downhill {
+            self.slope[1] as f64 + slope.abs() as f64 / self.slope[2] as f64
+        } else {
+            0.
+        }) as f32
     }
 
     pub fn initial_hp(&self, stamina: f32, strategy: usize, distance: f32) -> f32 {

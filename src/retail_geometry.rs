@@ -110,13 +110,13 @@ fn quaternion_multiply(a: Quaternion, b: Quaternion) -> Quaternion {
 // operands once; interpolation keeps the original float/double rounding order.
 #[derive(Clone, Debug)]
 #[repr(C, align(64))]
-struct AnimationSegment {
-    x: f64,
-    x_delta: f64,
-    z: f64,
-    z_delta: f64,
-    rotation: Quaternion,
-    rotation_delta: Quaternion,
+pub(crate) struct AnimationSegment {
+    pub(crate) x: f64,
+    pub(crate) x_delta: f64,
+    pub(crate) z: f64,
+    pub(crate) z_delta: f64,
+    pub(crate) rotation: Quaternion,
+    pub(crate) rotation_delta: Quaternion,
 }
 
 impl AnimationSegment {
@@ -157,9 +157,9 @@ fn animation_segments(xs: &[f32], zs: &[f32], rotation: &[Quaternion]) -> Vec<An
 }
 
 #[derive(Clone, Debug)]
-struct OverrunAnimation {
-    distance: f32,
-    segments: Vec<AnimationSegment>,
+pub(crate) struct OverrunAnimation {
+    pub(crate) distance: f32,
+    pub(crate) segments: Vec<AnimationSegment>,
 }
 
 impl OverrunAnimation {
@@ -179,14 +179,14 @@ impl OverrunAnimation {
 pub struct CourseGeometry {
     pub course_id: i32,
     pub distance: f32,
-    distance_to_world: f32,
-    segments: Vec<AnimationSegment>,
-    overrun: Option<OverrunAnimation>,
-    rotation_fix: Quaternion,
-    initial_lane_max: f32,
-    lane_max_changes: Vec<(f32, f32)>,
+    pub(crate) distance_to_world: f32,
+    pub(crate) segments: Vec<AnimationSegment>,
+    pub(crate) overrun: Option<OverrunAnimation>,
+    pub(crate) rotation_fix: Quaternion,
+    pub(crate) initial_lane_max: f32,
+    pub(crate) lane_max_changes: Vec<(f32, f32)>,
     // start, end, corner ID, persistent final-corner flag, explicit straight exit
-    corner_events: Vec<(f32, f32, i32, bool, bool)>,
+    pub(crate) corner_events: Vec<(f32, f32, i32, bool, bool)>,
     pub final_corner_half: Option<(f32, f32)>,
     pub first_move_lane_point: f32,
     pub empty_in_move: bool,
@@ -216,8 +216,8 @@ impl Place {
 /// What the course's events set, from one distance until before another.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stretch {
-    from: f32,
-    until: f32,
+    pub(crate) from: f32,
+    pub(crate) until: f32,
     pub corner: i32,
     pub final_corner: bool,
     pub lane_max: f32,

@@ -603,6 +603,12 @@ impl RaceField {
         self.style_counts[strategy as usize]
     }
 
+    /// The order, the pacemaker with its section, and how far its handover is,
+    /// for `lockstep.rs`.
+    pub(crate) fn lockstep_state(&self) -> Option<(Vec<usize>, (usize, usize), usize, bool)> {
+        Some((self.order.borrow().clone(), self.section_pacemaker.get()?, self.pm_count.get(), self.pm_handed.get()))
+    }
+
     pub fn order_of(&self, i: usize) -> usize {
         self.rank_of.borrow()[i]
     }

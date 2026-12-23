@@ -173,12 +173,17 @@ impl ConservePowerState {
     }
 
     pub(crate) fn duration(&self, distance: f64, distance_type: i32) -> f64 {
-        let coefficient = match distance_type {
-            1 => 0.45, 2 => 1., 3 => 0.875, 4 => 0.8, _ => return 0.,
-        };
-        // Existing effect timers handle duration quantization once.
-        (self.gauge as f64 * distance.sqrt() * coefficient / 1450.) as f32 as f64
+        release_duration(self.gauge, distance, distance_type)
     }
+}
+
+/// How long the release of a gauge lasts.
+pub(crate) fn release_duration(gauge: f32, distance: f64, distance_type: i32) -> f64 {
+    let coefficient = match distance_type {
+        1 => 0.45, 2 => 1., 3 => 0.875, 4 => 0.8, _ => return 0.,
+    };
+    // Existing effect timers handle duration quantization once.
+    (gauge as f64 * distance.sqrt() * coefficient / 1450.) as f32 as f64
 }
 
 #[cfg(test)]

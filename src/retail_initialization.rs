@@ -465,10 +465,19 @@ impl PreparedInitialization {
             start_delay_max: number(parameters, "startDelayMax")? })
     }
 
+    /// [`Self::initialize`] with the runners in this order.
+    pub(crate) fn initialize_in_order(&self, seed: i32, order: &[usize]) -> Result<Initialization, String> {
+        self.initialize_horses(seed, order.iter().map(|&i| &self.horses[i]).collect())
+    }
+
     pub(crate) fn initialize(&self, seed: i32) -> Result<Initialization, String> {
+        self.initialize_horses(seed, self.horses.iter().collect())
+    }
+
+    fn initialize_horses(&self, seed: i32, horses: Vec<&PreparedHorse>) -> Result<Initialization, String> {
         let mut rng = RetailRandom::new(seed);
-        let mut rows: Vec<_> = self.horses.iter().map(|_| HorseInitialization::default()).collect();
-        for (horse, row) in self.horses.iter().zip(&mut rows) {
+        let mut rows: Vec<_> = horses.iter().map(|_| HorseInitialization::default()).collect();
+        for (horse, row) in horses.iter().zip(&mut rows) {
             for trigger in &horse.triggers {
                 let draw_start = rng.draw_count;
                 let windows = sample_trigger(&trigger.name, trigger.argument, &mut rng, &self.course)?;
@@ -478,21 +487,21 @@ impl PreparedInitialization {
             }
         }
         let mut stages = BTreeMap::from([("after_triggers".into(), rng.draw_count)]);
-        for (horse, row) in self.horses.iter().zip(&mut rows) {
+        for (horse, row) in horses.iter().zip(&mut rows) {
             let coefficient = horse.force_coefficient;
             let offset = if coefficient > 0. { rng.real(0., self.force_span) }
                 else if coefficient < 0. { rng.real(-self.force_span, 0.) } else { 0. };
             row.force_in_move_coefficient = coefficient + offset;
         }
         stages.insert("after_ai".into(), rng.draw_count);
-        for (horse, row) in self.horses.iter().zip(&mut rows) {
+        for (horse, row) in horses.iter().zip(&mut rows) {
             for (sid, checked) in &horse.skills {
                 let enabled = !checked || horse.wisdom_chance > rng.real(0., 100.);
                 row.skill_enabled.insert(sid.clone(), enabled);
             }
         }
         stages.insert("after_wisdom".into(), rng.draw_count);
-        for (horse, row) in self.horses.iter().zip(&mut rows) {
+        for (horse, row) in horses.iter().zip(&mut rows) {
             let mut multiplier = 1.0_f32;
             for (sid, modifiers) in &horse.delay_modifiers {
                 if row.skill_enabled[sid] {

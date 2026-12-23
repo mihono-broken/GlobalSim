@@ -661,7 +661,7 @@ pub fn is_visible(gap: f32, lane_gap: f32, vision: f32) -> bool {
 }
 
 #[inline]
-fn vision_width(gap: f32, vision: f32) -> f32 {
+pub(crate) fn vision_width(gap: f32, vision: f32) -> f32 {
     let ratio = gap / vision;
     ((ratio as f64 * 0.6388888955116272_f32 as f64
         + 0.1111111119389534_f32 as f64) * 0.5) as f32
@@ -901,29 +901,29 @@ impl MoveState {
     }
 }
 
-const EDGE: f32 = 0.055555559694767_f32;
-const STRAIGHT: f32 = 0.0555555559694767_f32;
-const CORRIDOR: f32 = 0.04444444924592972_f32;
-const CROWD: f32 = 0.1111111119389534_f32;
+pub(crate) const EDGE: f32 = 0.055555559694767_f32;
+pub(crate) const STRAIGHT: f32 = 0.0555555559694767_f32;
+pub(crate) const CORRIDOR: f32 = 0.04444444924592972_f32;
+pub(crate) const CROWD: f32 = 0.1111111119389534_f32;
 
 /// The best lane found so far on the way past the targets.
-struct Choice {
-    lane: f32,
-    phase: i32,
-    lane_preference: u8,
-    max_lane: f32,
-    side: SideRoom,
+pub(crate) struct Choice {
+    pub(crate) lane: f32,
+    pub(crate) phase: i32,
+    pub(crate) lane_preference: u8,
+    pub(crate) max_lane: f32,
+    pub(crate) side: SideRoom,
     /// Room on each side after another runner's body.
-    inward: f32,
-    outward: f32,
-    best: f32,
-    score: f32,
-    origin: f32,
-    route_side: f32,
+    pub(crate) inward: f32,
+    pub(crate) outward: f32,
+    pub(crate) best: f32,
+    pub(crate) score: f32,
+    pub(crate) origin: f32,
+    pub(crate) route_side: f32,
 }
 
 impl Choice {
-    fn new(lane: f32, phase: i32, lane_preference: u8, max_lane: f32, side_lane: f32, side: SideRoom) -> Self {
+    pub(crate) fn new(lane: f32, phase: i32, lane_preference: u8, max_lane: f32, side_lane: f32, side: SideRoom) -> Self {
         let inward = if side.in_space < lane { (side.in_space - side_lane).max(0.) } else { side.in_space };
         let outward = if side.out_space < max_lane - lane { (side.out_space - side_lane).max(0.) } else { side.out_space };
         Choice { lane, phase, lane_preference, max_lane, side, inward, outward,
@@ -932,7 +932,7 @@ impl Choice {
 
     /// Whether the owner can get to this lane at all.
     #[inline]
-    fn open(&self, candidate: f32) -> bool {
+    pub(crate) fn open(&self, candidate: f32) -> bool {
         (0. ..=self.max_lane).contains(&candidate) && self.side.reachable(self.lane, candidate)
     }
 
@@ -941,8 +941,9 @@ impl Choice {
         if delta < 0. { -delta <= self.inward } else { delta <= self.outward }
     }
 
+    /// A greater one than `score` cannot become the best.
     #[inline]
-    fn consider(&mut self, candidate: f32, origin: Option<f32>, route_side: f32) {
+    pub(crate) fn cost(&self, candidate: f32) -> f32 {
         let lane = self.lane;
         let weight = if candidate < lane {
             if self.phase == 0 { 100. }
@@ -952,7 +953,13 @@ impl Choice {
         let gap = lane - candidate;
         let skill = if (self.lane_preference == 1 && gap > 0.)
             || (self.lane_preference == 2 && gap < 0.) { 1.5 } else { 1. };
-        let cost = ((gap * weight) * skill).abs();
+        ((gap * weight) * skill).abs()
+    }
+
+    #[inline]
+    pub(crate) fn consider(&mut self, candidate: f32, origin: Option<f32>, route_side: f32) {
+        let lane = self.lane;
+        let cost = self.cost(candidate);
         // A tied route must improve both the target reach and body clearance.
         // Clearance can select a different obstacle side only when both routes
         // move toward that side. Two outward edges may straddle the owner;
@@ -971,7 +978,7 @@ impl Choice {
     }
 
     /// The lane without passing anyone, and the edges of its corridor.
-    fn straight(&self) -> (f32, f32, f32) {
+    pub(crate) fn straight(&self) -> (f32, f32, f32) {
         let lane = self.lane;
         if self.phase < 2 && self.side.can_in && lane > STRAIGHT {
             // Evaluate the shifted corridor in wide arithmetic, then store each
@@ -1135,7 +1142,7 @@ pub(crate) struct OverlapOrder {
 }
 
 impl OverlapOrder {
-    fn of(&mut self, lanes: &[f32]) -> &[usize] {
+    pub(crate) fn of(&mut self, lanes: &[f32]) -> &[usize] {
         if self.equal.len() != lanes.len() {
             self.equal = (0..lanes.len()).collect();
             comparison_sort(&mut self.equal, |_, _| std::cmp::Ordering::Equal);

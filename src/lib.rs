@@ -19,7 +19,7 @@ mod api;
 mod seed_sampling;
 mod race_workers;
 mod ffi;
-pub use api::{PreparedRace, RacePreparer, Simulation};
+pub use api::{run_gated, GatedOutcome, GatedRun, PreparedRace, RacePreparer, Simulation};
 pub use variants::{run_variants, Variant};
 #[cfg(feature = "external-geometry")]
 mod geometry_registry;
@@ -36,6 +36,10 @@ mod random_gen;
 mod retail_random;
 mod retail_rows;
 mod variants;
+#[cfg(target_arch = "x86_64")]
+mod eight;
+#[cfg(target_arch = "x86_64")]
+mod lockstep;
 mod rushing;
 mod retail_initialization;
 mod retail_physics;
@@ -732,6 +736,7 @@ struct Race {
     retail_runtime: bool,
     dt: f64,
     course: &'static CourseData,
+    course_id: i32,
     start_delays: Vec<Option<f64>>,
     parameter_orders: Vec<Vec<usize>>,
     rushing_scores: Vec<stadium_score::RushingScore>,
@@ -923,6 +928,7 @@ impl Race {
         retail_runtime,
         dt,
         course,
+        course_id: spec.course_id,
         start_delays: (0..n).map(|i| retail.map(|init| init.horses[i].start_delay as f64)).collect(),
         parameter_orders,
         rushing_scores: (0..n).map(|_| stadium_score::RushingScore::new()).collect(),

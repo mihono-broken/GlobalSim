@@ -30,14 +30,14 @@ mod retail_impl;
 #[path = "race_solver_variants.rs"]
 mod variants;
 pub(crate) use variants::{LateStats, Probe, StartState};
-pub(crate) use retail_impl::{RetailRuntimeConfig, RetailRuntimeState};
+pub(crate) use retail_impl::{LockstepRunner, RetailRuntimeConfig, RetailRuntimeState};
 
 // Extracted Global RaceParamDefine: LaneGap and solver.lane both use
 // course-width units, not metres. CompeteTop has separate entry/active caps.
-const SPOT_STRUGGLE_LANE_GAP: f64 = 0.165;
+pub(crate) const SPOT_STRUGGLE_LANE_GAP: f64 = 0.165;
 const DUEL_LANE_GAP: f64 = 0.25;
-const SPOT_STRUGGLE_CHECK_END_SECTION: f64 = 6.0;
-const SPOT_STRUGGLE_END_SECTION: f64 = 8.0;
+pub(crate) const SPOT_STRUGGLE_CHECK_END_SECTION: f64 = 6.0;
+pub(crate) const SPOT_STRUGGLE_END_SECTION: f64 = 8.0;
 
 // ---------------------------------------------------------------------------
 // Speed / acceleration tables (Object.freeze([...]) in RaceSolver.ts)
@@ -93,6 +93,16 @@ fn calc_base_accel(base_accel_const: f64, horse: &HorseParameters, phase: usize)
 const PHASE_DECELERATION: [f64; 3] = [-1.2, -0.8, -1.0];
 
 const STRATEGY_PROFICIENCY_MODIFIER_APPROX: [f64; 8] = [1.1, 1.0, 0.85, 0.75, 0.6, 0.4, 0.2, 0.1];
+
+/// The added target speed of a retail spot struggle.
+fn retail_spot_speed(guts: f32) -> f32 {
+    let argument = guts * 500.0_f32;
+    let power = (argument as f64).powf(0.6_f32 as f64) as f32;
+    power * 0.0001_f32
+}
+fn spot_struggle_duration(guts: f64, aptitude: usize) -> f64 {
+    (700.0 * guts).powf(0.5) * 0.012 * STRATEGY_PROFICIENCY_MODIFIER_APPROX[aptitude]
+}
 
 fn compete_dist_threshold(s: Strategy) -> f64 {
     match s {
@@ -3143,17 +3153,14 @@ impl RaceSolver {
 
     fn start_spot_struggle(&mut self) {
         let guts = self.horse.guts.max(1.0);
-        let strat_prof = STRATEGY_PROFICIENCY_MODIFIER_APPROX[self.horse.strategy_aptitude as usize];
         // v69: the Spot Struggle exponent is a float32 constant; retail uses the
         // same helper shape as the duel modifiers (doc 13.186).
         self.spot_struggle_modifier = if self.retail.is_some() {
-            let argument = (guts as f32) * 500.0_f32;
-            let power = (argument as f64).powf(0.6_f32 as f64) as f32;
-            (power * 0.0001_f32) as f64
+            retail_spot_speed(guts as f32) as f64
         } else {
             (500.0 * guts).powf(0.6) * 0.0001
         };
-        let duration = (700.0 * guts).powf(0.5) * 0.012 * strat_prof;
+        let duration = spot_struggle_duration(guts, self.horse.strategy_aptitude as usize);
         self.spot_struggle_active = true;
         self.spot_struggle_started = true;
         self.spot_struggle_timer.set(-duration);

@@ -64,6 +64,9 @@ pub struct PreparedRace {
     gate_perm: Option<Vec<usize>>,
     signature: Option<Value>,
     roster: Option<PreparedRoster>,
+    /// This race with some seed, before its first tick, for [`Self::outcomes`].
+    #[cfg(target_arch = "x86_64")]
+    sample: Option<Race>,
 }
 
 impl PreparedRace {
@@ -125,7 +128,9 @@ impl PreparedRace {
         } else { None };
         Ok(Self { spec, skills, initialization, retail_sections, retail_runtime,
             world_geometry, startup_pass, retain_all_frames: input.get("retainAllFrames").and_then(Value::as_bool) == Some(true),
-            gate_perm, signature: input.get("dataSignature").cloned(), roster: None })
+            gate_perm, signature: input.get("dataSignature").cloned(), roster: None,
+            #[cfg(target_arch = "x86_64")]
+            sample: None })
     }
 
     /// Run one independent seed with every mutable solver, RNG, timer and
@@ -143,6 +148,49 @@ impl PreparedRace {
         let mut outcome = self.finish(race);
         self.restore_order(&mut outcome);
         Ok(outcome)
+    }
+
+    /// [`Self::outcome`] for each seed. Where no skill can fire and the
+    /// processor has AVX2, eight races run in lockstep, with the same results.
+    pub fn outcomes(&mut self, seeds: &[i64]) -> Vec<Result<RaceOutcome, String>> {
+        let mut outcomes = Vec::with_capacity(seeds.len());
+        #[cfg(target_arch = "x86_64")]
+        for seeds in seeds.chunks(lockstep::LANES) {
+            outcomes.extend(self.lockstep(seeds).unwrap_or_else(|| seeds.iter().map(|&seed| self.outcome(seed)).collect()));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        outcomes.extend(seeds.iter().map(|&seed| self.outcome(seed)));
+        outcomes
+    }
+
+    /// Prepare for [`Self::in_lockstep`]. None if a skill can fire.
+    #[cfg(target_arch = "x86_64")]
+    fn sample(&mut self) -> Option<()> {
+        if !self.retail_runtime || self.spec.horses.iter().any(|horse| !horse.skills.is_empty()) { return None; }
+        if self.sample.is_none() { self.sample = Some(self.start(1).ok()?); }
+        Some(())
+    }
+
+    /// Without skills, races only differ in what `Start` sets.
+    #[cfg(target_arch = "x86_64")]
+    fn in_lockstep(&self, seed: i64, order: Vec<usize>) -> Option<lockstep::Start<'_>> {
+        let seeded = self.initialization.as_ref()?.initialize_in_order(i32::try_from(seed).ok()?, &order).ok()?;
+        lockstep::Start::new(self.sample.as_ref()?, seeded, order).ok()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn lockstep(&mut self, seeds: &[i64]) -> Option<Vec<Result<RaceOutcome, String>>> {
+        if seeds.len() < lockstep::FEWEST_RACES || !lockstep::supported() { return None; }
+        self.sample()?;
+        let order: Vec<usize> = (0..self.spec.horses.len()).collect();
+        let starts = seeds.iter().map(|&seed| self.in_lockstep(seed, order.clone())).collect::<Option<Vec<_>>>()?;
+        let outcomes = lockstep::run(&starts)?;
+        drop(starts);
+        Some(outcomes.into_iter().zip(seeds).map(|(outcome, &seed)| match outcome {
+            Some((mut outcome, _)) => { self.restore_order(&mut outcome); Ok(outcome) }
+            // It reached the time limit.
+            None => self.outcome(seed),
+        }).collect())
     }
 
     /// Run the race to its end.
@@ -191,6 +239,63 @@ impl PreparedRace {
         }
         if let Some(perm) = &self.gate_perm { restore_request_order(&mut value, perm); }
         Ok(value)
+    }
+}
+
+/// A race for [`run_gated`]: which of the prepared ones, its seed, and other
+/// gates than the request has, in the order of its runners.
+pub struct GatedRun {
+    pub race: usize,
+    pub seed: i64,
+    pub gates: Vec<i32>,
+}
+
+pub struct GatedOutcome {
+    pub outcome: RaceOutcome,
+    /// Whether each runner had HP to spare. With more stamina, and nothing else
+    /// changed, the race would have had the same outcome.
+    pub spare_hp: Vec<bool>,
+}
+
+/// Run races in lockstep, where a request with these gates would give the same
+/// outcomes. None if they cannot, because a skill can fire, the processor
+/// has no AVX2 or two races have other courses or numbers of runners. A single
+/// None is a race that needs [`PreparedRace::outcome`].
+pub fn run_gated(races: &mut [&mut PreparedRace], runs: &[GatedRun]) -> Option<Vec<Option<GatedOutcome>>> {
+    #[cfg(not(target_arch = "x86_64"))]
+    return None;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if !lockstep::supported() { return None; }
+        for race in races.iter_mut() { race.sample()?; }
+        let mut outcomes = Vec::with_capacity(runs.len());
+        for runs in runs.chunks(lockstep::LANES) {
+            let mut orders = Vec::with_capacity(runs.len());
+            let mut starts = Vec::with_capacity(runs.len());
+            for run in runs {
+                let race = &races[run.race];
+                let n = race.spec.horses.len();
+                if run.gates.len() != n { return None; }
+                let mut order: Vec<usize> = (0..n).collect();
+                order.sort_by_key(|&i| run.gates[i]);
+                // From places in the request to places in the prepared race.
+                let places = match &race.gate_perm {
+                    None => order.clone(),
+                    Some(perm) => order.iter().map(|i| perm.iter().position(|k| k == i).unwrap()).collect(),
+                };
+                starts.push(race.in_lockstep(run.seed, places)?);
+                orders.push(order);
+            }
+            for (outcome, order) in lockstep::run(&starts)?.into_iter().zip(orders) {
+                outcomes.push(outcome.map(|(mut outcome, spare)| {
+                    outcome.restore_order(&order);
+                    let mut spare_hp = vec![false; order.len()];
+                    for (spare, &i) in spare.into_iter().zip(&order) { spare_hp[i] = spare; }
+                    GatedOutcome { outcome, spare_hp }
+                }));
+            }
+        }
+        Some(outcomes)
     }
 }
 

@@ -6,10 +6,10 @@ use crate::retail_random::RandomSource;
 
 #[derive(Clone, Default)]
 pub struct SlopeState {
-    next_event: usize,
+    pub(crate) next_event: usize,
     /// Where the next event is, or before the first update zero.
-    next_start: f32,
-    end: f32,
+    pub(crate) next_start: f32,
+    pub(crate) end: f32,
     pub region: Option<usize>,
     pub value: f32,
 }
@@ -86,10 +86,12 @@ impl RushingParameters {
 
 #[derive(Clone)]
 pub struct RushingState {
-    parameters: RushingParameters,
-    style: usize,
-    start_distance: f32,
-    start_section: Option<(f32, i32)>,
+    pub(crate) parameters: RushingParameters,
+    pub(crate) style: usize,
+    pub(crate) start_distance: f32,
+    pub(crate) start_section: Option<(f32, i32)>,
+    /// A 24th of the course, if made for one.
+    course_section: f32,
     pub active: bool,
     pub used: bool,
     pub mode: i32,
@@ -106,6 +108,7 @@ impl RushingState {
             style,
             start_distance,
             start_section: None,
+            course_section: 0.,
             active: false,
             used: false,
             mode: 0,
@@ -120,8 +123,17 @@ impl RushingState {
     pub fn new_at_section(parameters: RushingParameters, style: usize,
                           course_distance: f32, section: Option<i32>) -> Self {
         let mut state = Self::new(parameters, style, f32::INFINITY);
+        state.course_section = course_distance / 24.;
         state.start_section = section.map(|index| (course_distance / 24., index - 1));
         state
+    }
+
+    /// The same runner in another race, which rushes from this section.
+    pub(crate) fn restart(&mut self, section: Option<i32>) {
+        let length = self.course_section;
+        *self = Self::new(self.parameters, self.style, f32::INFINITY);
+        self.course_section = length;
+        self.start_section = section.map(|index| (length, index - 1));
     }
 
     fn choose_mode(&self, rng: &mut impl RandomSource) -> i32 {
@@ -214,8 +226,8 @@ impl RushingState {
 
 #[derive(Clone, Copy)]
 pub struct DownhillParameters {
-    end_percent: f32,
-    wisdom_rate: f32,
+    pub(crate) end_percent: f32,
+    pub(crate) wisdom_rate: f32,
 }
 impl DownhillParameters {
     pub fn from_value(value: &Value) -> Result<Self, String> {

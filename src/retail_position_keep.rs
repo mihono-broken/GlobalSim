@@ -42,19 +42,19 @@ pub enum Mode {
 pub struct Parameters {
     pub pacemaker_forward_range: f32,
     pub pacemaker_not_forward_count: usize,
-    start_section: f32,
-    end_section: f32,
-    cooldown: f32,
-    interval: f32,
-    continue_sections: [f32; 2],
-    base_distance: f32,
-    distance_coefficient: f32,
-    gaps: [[f32; 2]; 3],
-    middle_gap_coefficient: f32,
-    speed_end: [f32; 3],
-    overtake_end: [f32; 2],
-    wisdom: [[f32; 2]; 3],
-    coefficients: [[f32; 2]; 5],
+    pub(crate) start_section: f32,
+    pub(crate) end_section: f32,
+    pub(crate) cooldown: f32,
+    pub(crate) interval: f32,
+    pub(crate) continue_sections: [f32; 2],
+    pub(crate) base_distance: f32,
+    pub(crate) distance_coefficient: f32,
+    pub(crate) gaps: [[f32; 2]; 3],
+    pub(crate) middle_gap_coefficient: f32,
+    pub(crate) speed_end: [f32; 3],
+    pub(crate) overtake_end: [f32; 2],
+    pub(crate) wisdom: [[f32; 2]; 3],
+    pub(crate) coefficients: [[f32; 2]; 5],
 }
 
 impl Parameters {
@@ -198,7 +198,7 @@ impl Default for State {
     }
 }
 
-fn base_style(style: usize) -> usize {
+pub(crate) fn base_style(style: usize) -> usize {
     if style == 5 {
         1
     } else {
@@ -207,7 +207,7 @@ fn base_style(style: usize) -> usize {
 }
 
 impl State {
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.mode = None;
         self.coefficient = 1.;
         self.cooldown = 1.;
